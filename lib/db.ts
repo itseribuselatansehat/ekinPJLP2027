@@ -1,0 +1,1269 @@
+import {
+  ActivityCategory,
+  ActivityLog,
+  ActivityPhoto,
+  AppSettings,
+  AuditLog,
+  AuthSession,
+  DatasetMode,
+  DatasetStore,
+  Employee,
+  EmployeeEvaluation,
+  LocationItem,
+  MonthlyReportRecord,
+  ScheduleStatus,
+  SpreadsheetConfig,
+  UserAccount,
+  UserRole,
+  ValidationDecision,
+  ValidationRecord,
+  WorkSchedule,
+} from './types';
+import { createSeedForMode, hashPasswordSync } from './seed';
+import {
+  computeEmployeePerformance,
+  getEvaluationCategoryStatus,
+  getMonthDateRange,
+} from './scoring';
+import {
+  buildSpreadsheetSyncPayload,
+  callSpreadsheetBridge,
+  DEFAULT_SPREADSHEET_CONFIG,
+} from './sheets';
+import {
+  findTimeConflict,
+  getJakartaCurrentMonth,
+  getJakartaNowISO,
+  validateAndCalculateDuration,
+} from './time';
+
+const IDB_NAME = 'si_jaga_bersih_pkss_db';
+const IDB_VERSION = 1;
+const IDB_STORE = 'datasets';
+const SESSION_KEY = 'sijagabersih_auth_session_v1';
+const FALLBACK_PREFIX = 'sijagabersih_dataset_v1_';
+
+function openIDB(): Promise<IDBDatabase | null> {
+  if (typeof window === 'undefined' || !('indexedDB' in window)) {
+    return Promise.resolve(null);
+  }
+  return new Promise((resolve) => {
+    try {
+      const req = window.indexedDB.open(IDB_NAME, IDB_VERSION);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(IDB_STORE)) {
+          db.createObjectStore(IDB_STORE);
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function idbGet(key: string): Promise<DatasetStore | null> {
+  const db = await openIDB();
+  if (!db) {
+    try {
+      const raw = localStorage.getItem(FALLBACK_PREFIX + key);
+      return raw ? (JSON.parse(raw) as DatasetStore) : null;
+    } catch {
+      return null;
+    }
+  }
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE, 'readonly');
+      const store = tx.objectStore(IDB_STORE);
+      const req = store.get(key);
+      req.onsuccess = () => resolve((req.result as DatasetStore) || null);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function idbSet(key: string, value: DatasetStore): Promise<void> {
+  const db = await openIDB();
+  if (!db) {
+    try {
+      localStorage.setItem(FALLBACK_PREFIX + key, JSON.stringify(value));
+    } catch {
+      // Ignore quota errors on fallback
+    }
+    return;
+  }
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE, 'readwrite');
+      const store = tx.objectStore(IDB_STORE);
+      store.put(value, key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+export function generateId(prefix: string): string {
+  const rand = Math.random().toString(36).slice(2, 8);
+  const ts = Date.now().toString(36);
+  return `${prefix}_${ts}_${rand}`;
+}
+
+export function canSupervisorAccessEmployee(
+  store: DatasetStore,
+  session: AuthSession,
+  emp: Employee
+): boolean {
+  if (session.role === 'admin') return true;
+  if (session.role === 'pic') {
+    return emp.picId === session.employeeId;
+  }
+  if (session.role === 'kapustu') {
+    if (emp.kapustuId === session.employeeId || emp.picId === session.employeeId) return true;
+    const kapustuEmp = store.employees.find((e) => e.id === session.employeeId);
+    return Boolean(kapustuEmp?.locationId && emp.locationId === kapustuEmp.locationId);
+  }
+  return emp.id === session.employeeId;
+}
+
+export function canSupervisorAccessLog(
+  store: DatasetStore,
+  session: AuthSession,
+  log: ActivityLog
+): boolean {
+  if (session.role === 'admin') return true;
+  if (session.role === 'pic') {
+    return log.picId === session.employeeId;
+  }
+  if (session.role === 'kapustu') {
+    if (log.kapustuId === session.employeeId || log.picId === session.employeeId) return true;
+    const kapustuEmp = store.employees.find((e) => e.id === session.employeeId);
+    return Boolean(kapustuEmp?.locationId && log.locationId === kapustuEmp.locationId);
+  }
+  return log.employeeId === session.employeeId;
+}
+
+export async function loadDataset(mode: DatasetMode): Promise<DatasetStore> {
+  const existing = await idbGet(mode);
+  if (existing && existing.users && existing.locations && existing.activity_categories) {
+    if (mode === 'demo' && (!existing.version || existing.version < 2)) {
+      const freshDemo = createSeedForMode('demo');
+      await idbSet('demo', freshDemo);
+      return freshDemo;
+    }
+    const normalized: DatasetStore = {
+      ...existing,
+      employee_evaluations: existing.employee_evaluations || [],
+      app_settings: {
+        ...existing.app_settings,
+        spreadsheetConfig: existing.app_settings.spreadsheetConfig || { ...DEFAULT_SPREADSHEET_CONFIG },
+      },
+    };
+    return normalized;
+  }
+  const seeded = createSeedForMode(mode);
+  await idbSet(mode, seeded);
+  return seeded;
+}
+
+export async function saveDataset(store: DatasetStore): Promise<void> {
+  await idbSet(store.mode, store);
+}
+
+export async function resetDataset(mode: DatasetMode): Promise<DatasetStore> {
+  const fresh = createSeedForMode(mode);
+  await idbSet(mode, fresh);
+  return fresh;
+}
+
+export function loadSavedSession(): AuthSession | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = localStorage.getItem(SESSION_KEY);
+    if (!raw) return null;
+    return JSON.parse(raw) as AuthSession;
+  } catch {
+    return null;
+  }
+}
+
+export function saveSession(session: AuthSession | null): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (!session) {
+      localStorage.removeItem(SESSION_KEY);
+    } else {
+      localStorage.setItem(SESSION_KEY, JSON.stringify(session));
+    }
+  } catch {
+    // ignore
+  }
+}
+
+function appendAudit(
+  store: DatasetStore,
+  actor: { id: string; name: string; role: UserRole },
+  action: AuditLog['action'],
+  collection: string,
+  targetId: string,
+  summary: string,
+  details?: string
+): AuditLog[] {
+  const entry: AuditLog = {
+    id: generateId('aud'),
+    actorId: actor.id,
+    actorName: actor.name,
+    actorRole: actor.role,
+    action,
+    collection,
+    targetId,
+    summary,
+    details,
+    timestamp: getJakartaNowISO(),
+    isDemo: store.mode === 'demo',
+  };
+  return [entry, ...store.audit_logs].slice(0, 1000);
+}
+
+function recomputeCurrentMonthScores(store: DatasetStore): DatasetStore {
+  const currentMonth = getJakartaCurrentMonth();
+  const { startDate, endDate } = getMonthDateRange(currentMonth);
+  const pjlp = store.employees.filter(
+    (e) => e.category === 'keamanan' || e.category === 'kebersihan'
+  );
+  const scores = pjlp.map((emp) =>
+    computeEmployeePerformance({
+      employee: emp,
+      logs: store.activity_logs,
+      schedules: store.work_schedules,
+      weights: store.app_settings.weights,
+      periodType: 'monthly',
+      periodKey: currentMonth,
+      startDate,
+      endDate,
+    })
+  );
+  return {
+    ...store,
+    performance_scores: scores,
+  };
+}
+
+/**
+ * Authenticates username/password against the selected dataset mode (demo or operational).
+ */
+export async function authenticateUser(
+  mode: DatasetMode,
+  username: string,
+  password: string
+): Promise<{ ok: true; session: AuthSession; store: DatasetStore } | { ok: false; error: string }> {
+  const store = await loadDataset(mode);
+  const cleanUsername = username.trim().toLowerCase();
+  const user = store.users.find((u) => u.username.toLowerCase() === cleanUsername);
+
+  if (!user) {
+    return { ok: false, error: 'Username tidak ditemukan pada mode data yang dipilih.' };
+  }
+  if (!user.isActive) {
+    return { ok: false, error: 'Akun ini sedang dinonaktifkan oleh Admin Kepegawaian.' };
+  }
+  const hashed = hashPasswordSync(password);
+  if (user.passwordHash !== hashed) {
+    return { ok: false, error: 'Kata sandi salah. Silakan periksa kembali.' };
+  }
+
+  const nowISO = getJakartaNowISO();
+  const session: AuthSession = {
+    userId: user.id,
+    username: user.username,
+    role: user.role,
+    fullName: user.fullName,
+    employeeId: user.employeeId,
+    mode,
+    loginAt: nowISO,
+  };
+
+  const updatedStore: DatasetStore = {
+    ...store,
+    audit_logs: appendAudit(
+      store,
+      { id: user.id, name: user.fullName, role: user.role },
+      'LOGIN',
+      'users',
+      user.id,
+      `Pengguna ${user.username} (${user.role.toUpperCase()}) masuk ke sistem`
+    ),
+  };
+
+  await saveDataset(updatedStore);
+  saveSession(session);
+  return { ok: true, session, store: updatedStore };
+}
+
+/**
+ * Compress an uploaded image File into a compact JPEG dataURL suitable for IndexedDB storage.
+ */
+export function compressImageFile(file: File, maxWidth = 1024, quality = 0.78): Promise<{
+  dataUrl: string;
+  sizeBytes: number;
+  mimeType: string;
+}> {
+  return new Promise((resolve, reject) => {
+    if (!file.type.startsWith('image/')) {
+      reject(new Error('File harus berupa gambar (JPG, PNG, atau WebP).'));
+      return;
+    }
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Gagal membaca file foto.'));
+    reader.onload = () => {
+      const img = new window.Image();
+      img.onerror = () => reject(new Error('Format gambar tidak dapat diproses.'));
+      img.onload = () => {
+        const scale = img.width > maxWidth ? maxWidth / img.width : 1;
+        const w = Math.round(img.width * scale);
+        const h = Math.round(img.height * scale);
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve({
+            dataUrl: reader.result as string,
+            sizeBytes: file.size,
+            mimeType: file.type,
+          });
+          return;
+        }
+        ctx.drawImage(img, 0, 0, w, h);
+        const dataUrl = canvas.toDataURL('image/jpeg', quality);
+        const approxBytes = Math.round((dataUrl.length * 3) / 4);
+        resolve({ dataUrl, sizeBytes: approxBytes, mimeType: 'image/jpeg' });
+      };
+      img.src = reader.result as string;
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+/**
+ * Create or update an Activity Log with strict RBAC, category segregation, time validation, and overlap prevention.
+ */
+export async function upsertActivityLog(
+  store: DatasetStore,
+  session: AuthSession,
+  payload: {
+    id?: string;
+    employeeId?: string;
+    date: string;
+    categoryId: string;
+    startTime: string;
+    endTime: string;
+    crossesMidnight: boolean;
+    description: string;
+    workResult: string;
+    submitForValidation: boolean;
+    newPhotos?: Array<{ fileName: string; mimeType: string; dataUrl: string; sizeBytes: number }>;
+    keepPhotoIds?: string[];
+    correctionReason?: string;
+  }
+): Promise<{ ok: true; store: DatasetStore; log: ActivityLog } | { ok: false; error: string }> {
+  const targetEmployeeId =
+    session.role === 'petugas' ? session.employeeId : payload.employeeId || session.employeeId;
+
+  const employee = store.employees.find((e) => e.id === targetEmployeeId);
+  if (!employee) {
+    return { ok: false, error: 'Data pegawai tidak ditemukan.' };
+  }
+  if (employee.category !== 'keamanan' && employee.category !== 'kebersihan') {
+    return { ok: false, error: 'Hanya pegawai PJLP Keamanan atau Kebersihan yang dapat mengisi jurnal aktivitas.' };
+  }
+
+  // Enforce strict category separation (Section 8 PENTING)
+  const category = store.activity_categories.find((c) => c.id === payload.categoryId && c.isActive);
+  if (!category) {
+    return { ok: false, error: 'Jenis aktivitas tidak valid atau tidak aktif.' };
+  }
+  if (category.workerCategory !== employee.category) {
+    return {
+      ok: false,
+      error: `Aktivitas "${category.name}" bukan milik kategori ${employee.category.toUpperCase()}.`,
+    };
+  }
+
+  // Validate start/end time & midnight crossing
+  const timeCheck = validateAndCalculateDuration(
+    payload.startTime,
+    payload.endTime,
+    payload.crossesMidnight
+  );
+  if (!timeCheck.valid) {
+    return { ok: false, error: timeCheck.error || 'Rentang waktu tidak valid.' };
+  }
+
+  // Check overlap for same employee
+  const conflict = findTimeConflict(store.activity_logs, {
+    id: payload.id,
+    employeeId: employee.id,
+    date: payload.date,
+    startTime: payload.startTime,
+    endTime: payload.endTime,
+    crossesMidnight: payload.crossesMidnight,
+  });
+  if (conflict) {
+    return {
+      ok: false,
+      error: `Benturan waktu dengan aktivitas "${conflict.categoryName}" (${conflict.startTime}–${conflict.endTime}${conflict.crossesMidnight ? ' +1h' : ''}) pada tanggal ${conflict.date}.`,
+    };
+  }
+
+  if (payload.description.trim().length < 5) {
+    return { ok: false, error: 'Uraian/keterangan pekerjaan wajib diisi minimal 5 karakter.' };
+  }
+
+  const nowISO = getJakartaNowISO();
+  const location = store.locations.find((l) => l.id === employee.locationId);
+  const existing = payload.id ? store.activity_logs.find((l) => l.id === payload.id) : undefined;
+
+  if (existing) {
+    // RBAC check
+    if (session.role === 'petugas' && existing.employeeId !== session.employeeId) {
+      return { ok: false, error: 'Akses ditolak: Anda hanya dapat mengubah jurnal milik Anda sendiri.' };
+    }
+    if (existing.isLocked || existing.status === 'approved') {
+      if (session.role !== 'admin') {
+        return {
+          ok: false,
+          error:
+            'Catatan yang sudah disetujui berstatus terkunci dan tidak dapat diubah langsung oleh petugas. Hubungi Admin Kepegawaian untuk mekanisme koreksi resmi.',
+        };
+      }
+      if (!payload.correctionReason || payload.correctionReason.trim().length < 10) {
+        return {
+          ok: false,
+          error: 'Koreksi catatan yang sudah disetujui wajib menyertakan alasan koreksi (min. 10 karakter) untuk jejak audit.',
+        };
+      }
+    }
+  }
+
+  const logId = existing ? existing.id : generateId('act');
+
+  // Manage photos
+  const retainedPhotoIds = payload.keepPhotoIds ?? existing?.photoIds ?? [];
+  const addedPhotos: ActivityPhoto[] = (payload.newPhotos || []).map((p) => ({
+    id: generateId('pho'),
+    activityLogId: logId,
+    employeeId: employee.id,
+    fileName: p.fileName,
+    mimeType: p.mimeType,
+    dataUrl: p.dataUrl,
+    sizeBytes: p.sizeBytes,
+    uploadedAt: nowISO,
+    isDemo: store.mode === 'demo',
+  }));
+  const finalPhotoIds = [...retainedPhotoIds, ...addedPhotos.map((p) => p.id)];
+
+  const isAdminCorrection = Boolean(existing && existing.isLocked && session.role === 'admin');
+  const nextStatus: ActivityLog['status'] = isAdminCorrection
+    ? 'pending_validation'
+    : payload.submitForValidation
+      ? 'pending_validation'
+      : 'draft';
+
+  const savedLog: ActivityLog = {
+    id: logId,
+    employeeId: employee.id,
+    employeeName: employee.fullName,
+    workerCategory: employee.category,
+    locationId: employee.locationId,
+    locationName: location?.name || existing?.locationName || '-',
+    picId: employee.picId,
+    kapustuId: employee.kapustuId,
+    date: payload.date,
+    categoryId: category.id,
+    categoryName: category.name,
+    startTime: payload.startTime,
+    endTime: payload.endTime,
+    crossesMidnight: payload.crossesMidnight,
+    durationMinutes: timeCheck.durationMinutes,
+    description: payload.description.trim(),
+    workResult: payload.workResult.trim(),
+    photoIds: finalPhotoIds,
+    status: nextStatus,
+    isLocked: false,
+    lastValidationId: isAdminCorrection ? undefined : existing?.lastValidationId,
+    validatorName: isAdminCorrection ? undefined : existing?.validatorName,
+    validatedAt: isAdminCorrection ? undefined : existing?.validatedAt,
+    picNotes: isAdminCorrection ? undefined : existing?.picNotes,
+    taskComplianceScore: isAdminCorrection ? undefined : existing?.taskComplianceScore,
+    qualityScore: isAdminCorrection ? undefined : existing?.qualityScore,
+    correctionCount: isAdminCorrection
+      ? (existing?.correctionCount || 0) + 1
+      : existing?.correctionCount || 0,
+    lastCorrectionReason: isAdminCorrection
+      ? payload.correctionReason?.trim()
+      : existing?.lastCorrectionReason,
+    submittedAt:
+      nextStatus === 'pending_validation' ? nowISO : existing?.submittedAt,
+    createdAt: existing ? existing.createdAt : nowISO,
+    updatedAt: nowISO,
+    isDemo: store.mode === 'demo',
+  };
+
+  const nextLogs = existing
+    ? store.activity_logs.map((l) => (l.id === logId ? savedLog : l))
+    : [savedLog, ...store.activity_logs];
+
+  const nextPhotos = [
+    ...store.activity_photos.filter(
+      (p) => p.activityLogId !== logId || retainedPhotoIds.includes(p.id)
+    ),
+    ...addedPhotos,
+  ];
+
+  const actionType: AuditLog['action'] = isAdminCorrection
+    ? 'CORRECTION'
+    : payload.submitForValidation
+      ? 'SUBMIT'
+      : existing
+        ? 'UPDATE'
+        : 'CREATE';
+
+  const auditSummary = isAdminCorrection
+    ? `Koreksi resmi atas jurnal terkunci (${savedLog.employeeName}, ${savedLog.date}): ${payload.correctionReason}`
+    : `${existing ? 'Memperbarui' : 'Membuat'} jurnal aktivitas "${savedLog.categoryName}" (${savedLog.date}, ${savedLog.startTime}–${savedLog.endTime}) — Status: ${nextStatus}`;
+
+  let updatedStore: DatasetStore = {
+    ...store,
+    activity_logs: nextLogs,
+    activity_photos: nextPhotos,
+    audit_logs: appendAudit(
+      store,
+      { id: session.userId, name: session.fullName, role: session.role },
+      actionType,
+      'activity_logs',
+      logId,
+      auditSummary
+    ),
+  };
+  updatedStore = recomputeCurrentMonthScores(updatedStore);
+  await saveDataset(updatedStore);
+  return { ok: true, store: updatedStore, log: savedLog };
+}
+
+export async function deleteActivityLog(
+  store: DatasetStore,
+  session: AuthSession,
+  logId: string
+): Promise<{ ok: true; store: DatasetStore } | { ok: false; error: string }> {
+  const existing = store.activity_logs.find((l) => l.id === logId);
+  if (!existing) return { ok: false, error: 'Catatan aktivitas tidak ditemukan.' };
+
+  if (session.role === 'petugas') {
+    if (existing.employeeId !== session.employeeId) {
+      return { ok: false, error: 'Anda tidak berhak menghapus catatan petugas lain.' };
+    }
+    if (existing.status !== 'draft' && existing.status !== 'needs_revision') {
+      return { ok: false, error: 'Hanya catatan berstatus Draft atau Perlu Perbaikan yang dapat dihapus.' };
+    }
+  } else if (session.role === 'pic') {
+    return { ok: false, error: 'PIC tidak dapat menghapus catatan petugas; gunakan tindakan Tolak atau Kembalikan.' };
+  }
+
+  let updatedStore: DatasetStore = {
+    ...store,
+    activity_logs: store.activity_logs.filter((l) => l.id !== logId),
+    activity_photos: store.activity_photos.filter((p) => p.activityLogId !== logId),
+    audit_logs: appendAudit(
+      store,
+      { id: session.userId, name: session.fullName, role: session.role },
+      'DELETE',
+      'activity_logs',
+      logId,
+      `Menghapus jurnal "${existing.categoryName}" milik ${existing.employeeName} (${existing.date})`
+    ),
+  };
+  updatedStore = recomputeCurrentMonthScores(updatedStore);
+  await saveDataset(updatedStore);
+  return { ok: true, store: updatedStore };
+}
+
+/**
+ * PIC or Admin validates an activity log. Enforces PIC scope & mandatory reason on reject/revision.
+ */
+export async function validateActivityLog(
+  store: DatasetStore,
+  session: AuthSession,
+  payload: {
+    activityLogId: string;
+    decision: ValidationDecision;
+    notes: string;
+    taskComplianceScore: number;
+    qualityScore: number;
+  }
+): Promise<{ ok: true; store: DatasetStore } | { ok: false; error: string }> {
+  if (session.role !== 'pic' && session.role !== 'kapustu' && session.role !== 'admin') {
+    return {
+      ok: false,
+      error: 'Hanya Kapustu Pembantu, PIC, atau Admin Kepegawaian yang berwenang memvalidasi aktivitas.',
+    };
+  }
+
+  const log = store.activity_logs.find((l) => l.id === payload.activityLogId);
+  if (!log) return { ok: false, error: 'Aktivitas tidak ditemukan.' };
+
+  if (!canSupervisorAccessLog(store, session, log)) {
+    return {
+      ok: false,
+      error: 'Akses ditolak: Anda hanya dapat memvalidasi aktivitas petugas di unit/tanggung jawab Anda.',
+    };
+  }
+
+  if (
+    (payload.decision === 'rejected' || payload.decision === 'needs_revision') &&
+    payload.notes.trim().length < 5
+  ) {
+    return {
+      ok: false,
+      error: 'Alasan penolakan atau catatan perbaikan wajib diisi (minimal 5 karakter).',
+    };
+  }
+
+  const compliance = Math.max(0, Math.min(100, Math.round(payload.taskComplianceScore)));
+  const quality = Math.max(0, Math.min(100, Math.round(payload.qualityScore)));
+  const nowISO = getJakartaNowISO();
+
+  const valRecord: ValidationRecord = {
+    id: generateId('val'),
+    activityLogId: log.id,
+    employeeId: log.employeeId,
+    validatorId: session.employeeId || session.userId,
+    validatorName: session.fullName,
+    decision: payload.decision,
+    notes:
+      payload.notes.trim() ||
+      (payload.decision === 'approved' ? 'Disetujui sesuai bukti pelaksanaan.' : ''),
+    taskComplianceScore: compliance,
+    qualityScore: quality,
+    validatedAt: nowISO,
+    isDemo: store.mode === 'demo',
+  };
+
+  const updatedLog: ActivityLog = {
+    ...log,
+    status: payload.decision,
+    isLocked: payload.decision === 'approved',
+    lastValidationId: valRecord.id,
+    validatorName: session.fullName,
+    validatedAt: nowISO,
+    picNotes: valRecord.notes,
+    taskComplianceScore: compliance,
+    qualityScore: quality,
+    updatedAt: nowISO,
+  };
+
+  const decisionLabel =
+    payload.decision === 'approved'
+      ? 'MENYETUJUI'
+      : payload.decision === 'rejected'
+        ? 'MENOLAK'
+        : 'MENGEMBALIKAN UNTUK PERBAIKAN';
+
+  let updatedStore: DatasetStore = {
+    ...store,
+    activity_logs: store.activity_logs.map((l) => (l.id === log.id ? updatedLog : l)),
+    validations: [valRecord, ...store.validations],
+    audit_logs: appendAudit(
+      store,
+      { id: session.userId, name: session.fullName, role: session.role },
+      'VALIDATE',
+      'activity_logs',
+      log.id,
+      `${decisionLabel} aktivitas "${log.categoryName}" milik ${log.employeeName} (${log.date}). Nilai Kesesuaian: ${compliance}, Kualitas: ${quality}. Catatan: ${valRecord.notes}`
+    ),
+  };
+  updatedStore = recomputeCurrentMonthScores(updatedStore);
+  await saveDataset(updatedStore);
+  return { ok: true, store: updatedStore };
+}
+
+/**
+ * Admin Master Data: Upsert Employee + Linked User Account
+ */
+export async function upsertEmployeeAndAccount(
+  store: DatasetStore,
+  session: AuthSession,
+  payload: {
+    id?: string;
+    employeeCode: string;
+    internalIdNumber: string;
+    fullName: string;
+    category: Employee['category'];
+    position: string;
+    locationId: string;
+    picId?: string;
+    kapustuId?: string;
+    phone?: string;
+    isActive: boolean;
+    role: UserRole;
+    username: string;
+    password?: string; // required on create, optional on edit
+  }
+): Promise<{ ok: true; store: DatasetStore } | { ok: false; error: string }> {
+  if (session.role !== 'admin') {
+    return { ok: false, error: 'Hanya Admin Kepegawaian yang dapat mengelola data akun & pegawai.' };
+  }
+  const cleanUsername = payload.username.trim().toLowerCase();
+  if (!cleanUsername || cleanUsername.length < 3) {
+    return { ok: false, error: 'Username minimal 3 karakter.' };
+  }
+
+  const existingEmp = payload.id ? store.employees.find((e) => e.id === payload.id) : undefined;
+  const existingUser = existingEmp?.userId
+    ? store.users.find((u) => u.id === existingEmp.userId)
+    : undefined;
+
+  const usernameClash = store.users.find(
+    (u) => u.username.toLowerCase() === cleanUsername && u.id !== existingUser?.id
+  );
+  if (usernameClash) {
+    return { ok: false, error: `Username "${cleanUsername}" sudah digunakan oleh akun lain.` };
+  }
+
+  if (!existingUser && (!payload.password || payload.password.length < 6)) {
+    return { ok: false, error: 'Kata sandi awal minimal 6 karakter.' };
+  }
+
+  const nowISO = getJakartaNowISO();
+  const empId = existingEmp ? existingEmp.id : generateId('emp');
+  const userId = existingUser ? existingUser.id : generateId('usr');
+
+  const empRecord: Employee = {
+    id: empId,
+    employeeCode: payload.employeeCode.trim(),
+    internalIdNumber: payload.internalIdNumber.trim(),
+    fullName: payload.fullName.trim(),
+    category: payload.category,
+    position: payload.position.trim(),
+    locationId: payload.locationId,
+    picId: payload.picId || undefined,
+    kapustuId: payload.kapustuId || undefined,
+    userId,
+    phone: payload.phone?.trim(),
+    isActive: payload.isActive,
+    createdAt: existingEmp ? existingEmp.createdAt : nowISO,
+    updatedAt: nowISO,
+    isDemo: store.mode === 'demo',
+  };
+
+  const userRecord: UserAccount = {
+    id: userId,
+    username: cleanUsername,
+    passwordHash:
+      payload.password && payload.password.trim().length > 0
+        ? hashPasswordSync(payload.password.trim())
+        : existingUser!.passwordHash,
+    role: payload.role,
+    fullName: payload.fullName.trim(),
+    employeeId: empId,
+    isActive: payload.isActive,
+    createdAt: existingUser ? existingUser.createdAt : nowISO,
+    updatedAt: nowISO,
+    isDemo: store.mode === 'demo',
+  };
+
+  const nextEmployees = existingEmp
+    ? store.employees.map((e) => (e.id === empId ? empRecord : e))
+    : [...store.employees, empRecord];
+  const nextUsers = existingUser
+    ? store.users.map((u) => (u.id === userId ? userRecord : u))
+    : [...store.users, userRecord];
+
+  let updatedStore: DatasetStore = {
+    ...store,
+    employees: nextEmployees,
+    users: nextUsers,
+    audit_logs: appendAudit(
+      store,
+      { id: session.userId, name: session.fullName, role: session.role },
+      existingEmp ? 'UPDATE' : 'CREATE',
+      'users',
+      userId,
+      `${existingEmp ? 'Memperbarui' : 'Menambahkan'} akun ${empRecord.fullName} (${userRecord.username}, role: ${userRecord.role.toUpperCase()})`
+    ),
+  };
+  updatedStore = recomputeCurrentMonthScores(updatedStore);
+  await saveDataset(updatedStore);
+  return { ok: true, store: updatedStore };
+}
+
+export async function toggleAccountStatus(
+  store: DatasetStore,
+  session: AuthSession,
+  employeeId: string
+): Promise<{ ok: true; store: DatasetStore } | { ok: false; error: string }> {
+  if (session.role !== 'admin') {
+    return { ok: false, error: 'Hanya Admin Kepegawaian yang dapat mengubah status akun.' };
+  }
+  if (session.employeeId === employeeId) {
+    return { ok: false, error: 'Anda tidak dapat menonaktifkan akun Anda sendiri yang sedang login.' };
+  }
+  const emp = store.employees.find((e) => e.id === employeeId);
+  if (!emp) return { ok: false, error: 'Akun pegawai tidak ditemukan.' };
+  const nextActive = !emp.isActive;
+  const nowISO = getJakartaNowISO();
+
+  const updatedStore: DatasetStore = {
+    ...store,
+    employees: store.employees.map((e) =>
+      e.id === employeeId ? { ...e, isActive: nextActive, updatedAt: nowISO } : e
+    ),
+    users: store.users.map((u) =>
+      u.employeeId === employeeId || u.id === emp.userId
+        ? { ...u, isActive: nextActive, updatedAt: nowISO }
+        : u
+    ),
+    audit_logs: appendAudit(
+      store,
+      { id: session.userId, name: session.fullName, role: session.role },
+      'UPDATE',
+      'users',
+      emp.userId || emp.id,
+      `${nextActive ? 'Mengaktifkan' : 'Menonaktifkan'} akun ${emp.fullName}`
+    ),
+  };
+  await saveDataset(updatedStore);
+  return { ok: true, store: updatedStore };
+}
+
+export async function upsertLocation(
+  store: DatasetStore,
+  session: AuthSession,
+  payload: Omit<LocationItem, 'id' | 'createdAt' | 'isDemo'> & { id?: string }
+): Promise<{ ok: true; store: DatasetStore } | { ok: false; error: string }> {
+  if (session.role !== 'admin') return { ok: false, error: 'Akses ditolak.' };
+  const nowISO = getJakartaNowISO();
+  const existing = payload.id ? store.locations.find((l) => l.id === payload.id) : undefined;
+  const id = existing ? existing.id : generateId('loc');
+  const item: LocationItem = {
+    id,
+    code: payload.code.trim(),
+    name: payload.name.trim(),
+    address: payload.address.trim(),
+    islandArea: payload.islandArea.trim(),
+    isActive: payload.isActive,
+    createdAt: existing ? existing.createdAt : nowISO,
+    isDemo: store.mode === 'demo',
+  };
+  const updatedStore: DatasetStore = {
+    ...store,
+    locations: existing
+      ? store.locations.map((l) => (l.id === id ? item : l))
+      : [...store.locations, item],
+    audit_logs: appendAudit(
+      store,
+      { id: session.userId, name: session.fullName, role: session.role },
+      existing ? 'UPDATE' : 'CREATE',
+      'locations',
+      id,
+      `${existing ? 'Memperbarui' : 'Menambahkan'} lokasi penempatan: ${item.name}`
+    ),
+  };
+  await saveDataset(updatedStore);
+  return { ok: true, store: updatedStore };
+}
+
+export async function upsertActivityCategory(
+  store: DatasetStore,
+  session: AuthSession,
+  payload: Omit<ActivityCategory, 'id' | 'createdAt' | 'isDemo'> & { id?: string }
+): Promise<{ ok: true; store: DatasetStore } | { ok: false; error: string }> {
+  if (session.role !== 'admin') return { ok: false, error: 'Akses ditolak.' };
+  const nowISO = getJakartaNowISO();
+  const existing = payload.id
+    ? store.activity_categories.find((c) => c.id === payload.id)
+    : undefined;
+  const id = existing ? existing.id : generateId('cat');
+  const item: ActivityCategory = {
+    id,
+    code: payload.code.trim(),
+    name: payload.name.trim(),
+    workerCategory: payload.workerCategory,
+    description: payload.description.trim(),
+    isActive: payload.isActive,
+    createdAt: existing ? existing.createdAt : nowISO,
+    isDemo: store.mode === 'demo',
+  };
+  const updatedStore: DatasetStore = {
+    ...store,
+    activity_categories: existing
+      ? store.activity_categories.map((c) => (c.id === id ? item : c))
+      : [...store.activity_categories, item],
+    audit_logs: appendAudit(
+      store,
+      { id: session.userId, name: session.fullName, role: session.role },
+      existing ? 'UPDATE' : 'CREATE',
+      'activity_categories',
+      id,
+      `${existing ? 'Memperbarui' : 'Menambahkan'} master aktivitas (${item.workerCategory}): ${item.name}`
+    ),
+  };
+  await saveDataset(updatedStore);
+  return { ok: true, store: updatedStore };
+}
+
+export async function upsertWorkSchedule(
+  store: DatasetStore,
+  session: AuthSession,
+  payload: {
+    employeeId: string;
+    date: string;
+    status: ScheduleStatus;
+    shiftStart?: string;
+    shiftEnd?: string;
+    note?: string;
+  }
+): Promise<{ ok: true; store: DatasetStore } | { ok: false; error: string }> {
+  if (session.role !== 'admin' && session.role !== 'pic' && session.role !== 'kapustu') {
+    return {
+      ok: false,
+      error: 'Hanya Admin, PIC, atau Kapustu Pembantu yang dapat mengatur status jadwal/cuti/izin.',
+    };
+  }
+  const emp = store.employees.find((e) => e.id === payload.employeeId);
+  if (!emp) return { ok: false, error: 'Pegawai tidak ditemukan.' };
+  if (!canSupervisorAccessEmployee(store, session, emp)) {
+    return { ok: false, error: 'Anda hanya dapat mengatur jadwal petugas binaan/unit Anda.' };
+  }
+
+  const nowISO = getJakartaNowISO();
+  const existing = store.work_schedules.find(
+    (s) => s.employeeId === payload.employeeId && s.date === payload.date
+  );
+  const id = existing ? existing.id : generateId('sch');
+  const rec: WorkSchedule = {
+    id,
+    employeeId: payload.employeeId,
+    date: payload.date,
+    status: payload.status,
+    shiftStart: payload.shiftStart,
+    shiftEnd: payload.shiftEnd,
+    note: payload.note?.trim(),
+    updatedBy: session.fullName,
+    updatedAt: nowISO,
+    isDemo: store.mode === 'demo',
+  };
+
+  let updatedStore: DatasetStore = {
+    ...store,
+    work_schedules: existing
+      ? store.work_schedules.map((s) => (s.id === id ? rec : s))
+      : [...store.work_schedules, rec],
+    audit_logs: appendAudit(
+      store,
+      { id: session.userId, name: session.fullName, role: session.role },
+      existing ? 'UPDATE' : 'CREATE',
+      'work_schedules',
+      id,
+      `Mengatur jadwal ${emp.fullName} tanggal ${payload.date}: ${payload.status}${payload.note ? ` (${payload.note})` : ''}`
+    ),
+  };
+  updatedStore = recomputeCurrentMonthScores(updatedStore);
+  await saveDataset(updatedStore);
+  return { ok: true, store: updatedStore };
+}
+
+export async function updateAppSettings(
+  store: DatasetStore,
+  session: AuthSession,
+  nextSettings: Omit<AppSettings, 'id' | 'updatedAt' | 'isDemo'>
+): Promise<{ ok: true; store: DatasetStore } | { ok: false; error: string }> {
+  if (session.role !== 'admin') {
+    return { ok: false, error: 'Hanya Admin Kepegawaian yang dapat mengubah pengaturan sistem.' };
+  }
+  const w = nextSettings.weights;
+  const total = w.completeness + w.compliance + w.timeliness + w.quality + w.discipline;
+  if (total !== 100) {
+    return { ok: false, error: `Total bobot penilaian harus tepat 100% (saat ini ${total}%).` };
+  }
+
+  const nowISO = getJakartaNowISO();
+  let updatedStore: DatasetStore = {
+    ...store,
+    app_settings: {
+      ...nextSettings,
+      id: 'default',
+      updatedAt: nowISO,
+      isDemo: store.mode === 'demo',
+    },
+    audit_logs: appendAudit(
+      store,
+      { id: session.userId, name: session.fullName, role: session.role },
+      'SETTINGS_UPDATE',
+      'app_settings',
+      'default',
+      `Memperbarui pengaturan instansi & bobot penilaian (${w.completeness}/${w.compliance}/${w.timeliness}/${w.quality}/${w.discipline})`
+    ),
+  };
+  updatedStore = recomputeCurrentMonthScores(updatedStore);
+  await saveDataset(updatedStore);
+  return { ok: true, store: updatedStore };
+}
+
+export async function recordReportExport(
+  store: DatasetStore,
+  session: AuthSession,
+  report: Omit<MonthlyReportRecord, 'id' | 'generatedBy' | 'generatedByName' | 'generatedAt' | 'isDemo'>
+): Promise<DatasetStore> {
+  const nowISO = getJakartaNowISO();
+  const rec: MonthlyReportRecord = {
+    ...report,
+    id: generateId('rep'),
+    generatedBy: session.userId,
+    generatedByName: session.fullName,
+    generatedAt: nowISO,
+    isDemo: store.mode === 'demo',
+  };
+  const updatedStore: DatasetStore = {
+    ...store,
+    monthly_reports: [rec, ...store.monthly_reports].slice(0, 200),
+    audit_logs: appendAudit(
+      store,
+      { id: session.userId, name: session.fullName, role: session.role },
+      'REPORT_EXPORT',
+      'monthly_reports',
+      rec.id,
+      `Mengunduh/mencetak ${rec.title} (${rec.periodMonth})`
+    ),
+  };
+  await saveDataset(updatedStore);
+  return updatedStore;
+}
+
+export async function upsertEmployeeEvaluation(
+  store: DatasetStore,
+  session: AuthSession,
+  payload: {
+    id?: string;
+    employeeId: string;
+    periodMonth: string;
+    evaluationDate: string;
+    disiplinKehadiran: number;
+    tanggungJawabPenyelesaian: number;
+    kepatuhanKewajibanLarangan: number;
+    notes: string;
+  }
+): Promise<{ ok: true; store: DatasetStore; evaluation: EmployeeEvaluation } | { ok: false; error: string }> {
+  if (session.role !== 'admin' && session.role !== 'pic' && session.role !== 'kapustu') {
+    return {
+      ok: false,
+      error: 'Hanya Kapustu Pembantu, PIC, atau Admin Kepegawaian yang dapat mengisi penilaian pegawai.',
+    };
+  }
+
+  const emp = store.employees.find((e) => e.id === payload.employeeId);
+  if (!emp || (emp.category !== 'keamanan' && emp.category !== 'kebersihan')) {
+    return { ok: false, error: 'Pegawai PJLP tidak ditemukan.' };
+  }
+
+  if (!canSupervisorAccessEmployee(store, session, emp)) {
+    return {
+      ok: false,
+      error: 'Akses ditolak: Anda hanya dapat menilai pegawai PJLP di unit/tanggung jawab Anda.',
+    };
+  }
+
+  const clamp = (n: number) => Math.max(0, Math.min(100, Math.round(Number(n) || 0)));
+  const disiplin = clamp(payload.disiplinKehadiran);
+  const tanggungJawab = clamp(payload.tanggungJawabPenyelesaian);
+  const kepatuhan = clamp(payload.kepatuhanKewajibanLarangan);
+  const avg = Math.round(((disiplin + tanggungJawab + kepatuhan) / 3) * 10) / 10;
+
+  const existingList = store.employee_evaluations || [];
+  const existing =
+    (payload.id ? existingList.find((ev) => ev.id === payload.id) : undefined) ||
+    existingList.find(
+      (ev) => ev.employeeId === emp.id && ev.periodMonth === payload.periodMonth
+    );
+
+  const nowISO = getJakartaNowISO();
+  const loc = store.locations.find((l) => l.id === emp.locationId);
+  const id = existing ? existing.id : generateId('eval');
+
+  const record: EmployeeEvaluation = {
+    id,
+    employeeId: emp.id,
+    employeeName: emp.fullName,
+    workerCategory: emp.category,
+    locationId: emp.locationId,
+    locationName: loc?.name || '-',
+    periodMonth: payload.periodMonth,
+    evaluationDate: payload.evaluationDate,
+    evaluatorId: session.employeeId || session.userId,
+    evaluatorName: session.fullName,
+    evaluatorRole: session.role as 'admin' | 'pic' | 'kapustu',
+    disiplinKehadiran: disiplin,
+    disiplinStatus: getEvaluationCategoryStatus(disiplin),
+    tanggungJawabPenyelesaian: tanggungJawab,
+    tanggungJawabStatus: getEvaluationCategoryStatus(tanggungJawab),
+    kepatuhanKewajibanLarangan: kepatuhan,
+    kepatuhanStatus: getEvaluationCategoryStatus(kepatuhan),
+    averageScore: avg,
+    overallStatus: getEvaluationCategoryStatus(avg),
+    notes: payload.notes.trim(),
+    createdAt: existing ? existing.createdAt : nowISO,
+    updatedAt: nowISO,
+    isDemo: store.mode === 'demo',
+  };
+
+  const nextEvaluations = existing
+    ? existingList.map((ev) => (ev.id === id ? record : ev))
+    : [record, ...existingList];
+
+  const updatedStore: DatasetStore = {
+    ...store,
+    employee_evaluations: nextEvaluations,
+    audit_logs: appendAudit(
+      store,
+      { id: session.userId, name: session.fullName, role: session.role },
+      'EVALUATE',
+      'employee_evaluations',
+      id,
+      `Penilaian pegawai ${emp.fullName} (${payload.periodMonth}): Disiplin ${disiplin} (${record.disiplinStatus}), Tanggung Jawab ${tanggungJawab} (${record.tanggungJawabStatus}), Kepatuhan ${kepatuhan} (${record.kepatuhanStatus})`
+    ),
+  };
+  await saveDataset(updatedStore);
+  return { ok: true, store: updatedStore, evaluation: record };
+}
+
+export async function updateSpreadsheetConfig(
+  store: DatasetStore,
+  session: AuthSession,
+  config: SpreadsheetConfig
+): Promise<{ ok: true; store: DatasetStore } | { ok: false; error: string }> {
+  if (session.role !== 'admin') {
+    return { ok: false, error: 'Hanya Admin Kepegawaian yang dapat mengubah pengaturan Spreadsheet.' };
+  }
+  const nowISO = getJakartaNowISO();
+  const updatedStore: DatasetStore = {
+    ...store,
+    app_settings: {
+      ...store.app_settings,
+      spreadsheetConfig: config,
+      updatedAt: nowISO,
+    },
+    audit_logs: appendAudit(
+      store,
+      { id: session.userId, name: session.fullName, role: session.role },
+      'SETTINGS_UPDATE',
+      'app_settings',
+      'spreadsheetConfig',
+      `Memperbarui konfigurasi database Google Spreadsheet & Code.gs (Status: ${config.enabled ? 'Aktif' : 'Nonaktif'})`
+    ),
+  };
+  await saveDataset(updatedStore);
+  return { ok: true, store: updatedStore };
+}
+
+export async function syncDatabaseWithSpreadsheet(
+  store: DatasetStore,
+  session: AuthSession,
+  config: SpreadsheetConfig
+): Promise<{ ok: true; store: DatasetStore; message: string } | { ok: false; error: string }> {
+  if (session.role !== 'admin') {
+    return { ok: false, error: 'Hanya Admin Kepegawaian yang dapat melakukan sinkronisasi Spreadsheet.' };
+  }
+  const res = await callSpreadsheetBridge({
+    webAppUrl: config.webAppUrl,
+    apiKey: config.apiKey,
+    action: 'syncAll',
+    data: buildSpreadsheetSyncPayload(store),
+  });
+
+  const nowISO = getJakartaNowISO();
+  if (!res.ok) {
+    const failedConfig: SpreadsheetConfig = {
+      ...config,
+      lastSyncAt: nowISO,
+      lastSyncStatus: 'error',
+      lastSyncMessage: res.error || 'Gagal sinkronisasi ke Spreadsheet',
+    };
+    const nextStore: DatasetStore = {
+      ...store,
+      app_settings: { ...store.app_settings, spreadsheetConfig: failedConfig, updatedAt: nowISO },
+    };
+    await saveDataset(nextStore);
+    return { ok: false, error: failedConfig.lastSyncMessage || 'Sinkronisasi gagal.' };
+  }
+
+  const okMsg = res.message || 'Berhasil mengirim seluruh data ke Google Spreadsheet.';
+  const syncedConfig: SpreadsheetConfig = {
+    ...config,
+    enabled: true,
+    lastSyncAt: nowISO,
+    lastSyncStatus: 'success',
+    lastSyncMessage: okMsg,
+  };
+  const updatedStore: DatasetStore = {
+    ...store,
+    app_settings: { ...store.app_settings, spreadsheetConfig: syncedConfig, updatedAt: nowISO },
+    audit_logs: appendAudit(
+      store,
+      { id: session.userId, name: session.fullName, role: session.role },
+      'SHEETS_SYNC',
+      'database',
+      config.spreadsheetId || 'spreadsheet',
+      okMsg
+    ),
+  };
+  await saveDataset(updatedStore);
+  return { ok: true, store: updatedStore, message: okMsg };
+}
+
+export async function restoreDatabaseFromBackup(
+  currentMode: DatasetMode,
+  session: AuthSession,
+  rawJson: string
+): Promise<{ ok: true; store: DatasetStore } | { ok: false; error: string }> {
+  if (session.role !== 'admin') {
+    return { ok: false, error: 'Hanya Admin Kepegawaian yang dapat melakukan pemulihan backup database.' };
+  }
+  try {
+    const parsed = JSON.parse(rawJson) as DatasetStore;
+    if (
+      !parsed ||
+      !Array.isArray(parsed.users) ||
+      !Array.isArray(parsed.employees) ||
+      !Array.isArray(parsed.locations) ||
+      !Array.isArray(parsed.activity_categories) ||
+      !Array.isArray(parsed.activity_logs) ||
+      !parsed.app_settings
+    ) {
+      return { ok: false, error: 'Struktur file backup JSON tidak valid.' };
+    }
+    const restored: DatasetStore = {
+      ...parsed,
+      mode: currentMode,
+      employee_evaluations: parsed.employee_evaluations || [],
+      audit_logs: appendAudit(
+        parsed,
+        { id: session.userId, name: session.fullName, role: session.role },
+        'BACKUP_RESTORE',
+        'database',
+        currentMode,
+        `Memulihkan cadangan database pada mode ${currentMode.toUpperCase()} (${parsed.activity_logs.length} jurnal aktivitas)`
+      ),
+    };
+    await saveDataset(restored);
+    return { ok: true, store: restored };
+  } catch {
+    return { ok: false, error: 'File JSON rusak atau tidak dapat dibaca.' };
+  }
+}

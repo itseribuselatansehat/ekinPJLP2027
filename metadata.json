@@ -1,0 +1,6 @@
+{
+  "name": "SIKENDI PJLP – Puskesmas Kepulauan Seribu Selatan",
+  "description": "Sistem Informasi Kinerja Harian Digital PJLP (Keamanan dan Kebersihan) Puskesmas Kepulauan Seribu Selatan. Satu Aktivitas, Satu Catatan, Satu Bukti Kinerja.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

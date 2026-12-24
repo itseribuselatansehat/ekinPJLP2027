@@ -19,7 +19,7 @@ import {
   ValidationRecord,
   WorkSchedule,
 } from './types';
-import { createSeedForMode, hashPasswordSync } from './seed';
+import { createDemoSeed, createSeedForMode, hashPasswordSync } from './seed';
 import {
   computeEmployeePerformance,
   getEvaluationCategoryStatus,
@@ -1493,6 +1493,548 @@ export async function syncDatabaseWithSpreadsheet(
   };
   await saveDataset(updatedStore);
   return { ok: true, store: updatedStore, message: okMsg };
+}
+
+function toBool(val: unknown, fallback = false): boolean {
+  if (typeof val === 'boolean') return val;
+  if (typeof val === 'string') {
+    const low = val.trim().toLowerCase();
+    if (low === 'true' || low === '1' || low === 'ya' || low === 'yes') return true;
+    if (low === 'false' || low === '0' || low === 'tidak' || low === 'no') return false;
+  }
+  if (typeof val === 'number') return val !== 0;
+  return fallback;
+}
+
+function toNum(val: unknown, fallback = 0): number {
+  if (typeof val === 'number' && Number.isFinite(val)) return val;
+  if (typeof val === 'string' && val.trim() !== '') {
+    const n = Number(val);
+    if (Number.isFinite(n)) return n;
+  }
+  return fallback;
+}
+
+function toStr(val: unknown, fallback = ''): string {
+  if (val === undefined || val === null) return fallback;
+  return String(val);
+}
+
+function toStringArray(val: unknown): string[] {
+  if (Array.isArray(val)) return val.map((v) => String(v));
+  if (typeof val === 'string' && val.trim()) {
+    try {
+      const parsed = JSON.parse(val);
+      if (Array.isArray(parsed)) return parsed.map((v) => String(v));
+    } catch {
+      return val
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+    }
+  }
+  return [];
+}
+
+/**
+ * Sends the complete dummy dataset (11 accounts with password hashes, employees,
+ * locations, activity catalog, logs, photos metadata, validations, evaluations,
+ * schedules, and settings) directly into the Google Apps Script Spreadsheet database.
+ */
+export async function syncDemoSeedWithSpreadsheet(
+  currentStore: DatasetStore,
+  session: AuthSession,
+  config: SpreadsheetConfig
+): Promise<{ ok: true; store: DatasetStore; message: string; counts?: Record<string, number> } | { ok: false; error: string }> {
+  if (session.role !== 'admin') {
+    return {
+      ok: false,
+      error: 'Hanya Admin Kepegawaian yang dapat menyimpan data dummy & akun ke GAS.',
+    };
+  }
+  const demoSeed = createDemoSeed();
+  const res = await callSpreadsheetBridge({
+    webAppUrl: config.webAppUrl,
+    apiKey: config.apiKey,
+    action: 'seedDemo',
+    data: buildSpreadsheetSyncPayload(demoSeed),
+  });
+
+  const nowISO = getJakartaNowISO();
+  if (!res.ok) {
+    const failedConfig: SpreadsheetConfig = {
+      ...config,
+      lastSyncAt: nowISO,
+      lastSyncStatus: 'error',
+      lastSyncMessage: res.error || 'Gagal menyimpan data dummy & akun ke GAS.',
+    };
+    const nextStore: DatasetStore = {
+      ...currentStore,
+      app_settings: {
+        ...currentStore.app_settings,
+        spreadsheetConfig: failedConfig,
+        updatedAt: nowISO,
+      },
+    };
+    await saveDataset(nextStore);
+    return { ok: false, error: failedConfig.lastSyncMessage || 'Gagal menyimpan ke GAS.' };
+  }
+
+  const okMsg =
+    res.message ||
+    `Data dummy & ${demoSeed.users.length} akun berhasil disimpan ke database Google Apps Script.`;
+  const syncedConfig: SpreadsheetConfig = {
+    ...config,
+    enabled: true,
+    lastSyncAt: nowISO,
+    lastSyncStatus: 'success',
+    lastSyncMessage: okMsg,
+  };
+  const updatedStore: DatasetStore = {
+    ...currentStore,
+    app_settings: {
+      ...currentStore.app_settings,
+      spreadsheetConfig: syncedConfig,
+      updatedAt: nowISO,
+    },
+    audit_logs: appendAudit(
+      currentStore,
+      { id: session.userId, name: session.fullName, role: session.role },
+      'SHEETS_SYNC',
+      'database',
+      config.spreadsheetId || 'spreadsheet',
+      `Seed dummy & ${demoSeed.users.length} akun ke GAS Spreadsheet`
+    ),
+  };
+  await saveDataset(updatedStore);
+  return { ok: true, store: updatedStore, message: okMsg, counts: res.counts };
+}
+
+/**
+ * Applies pulled rows from Google Apps Script Spreadsheet into the local dataset store,
+ * preserving login password hashes and current spreadsheet connection config.
+ */
+export async function applyPulledSpreadsheetData(
+  currentStore: DatasetStore,
+  session: AuthSession,
+  rawData: Record<string, unknown>
+): Promise<{ ok: true; store: DatasetStore; message: string } | { ok: false; error: string }> {
+  if (session.role !== 'admin') {
+    return {
+      ok: false,
+      error: 'Hanya Admin Kepegawaian yang dapat menerapkan data dari Google Spreadsheet.',
+    };
+  }
+  const nowISO = getJakartaNowISO();
+  const isDemo = currentStore.mode === 'demo';
+  const existingUsersById = new Map(currentStore.users.map((u) => [u.id, u]));
+  const existingEmpsById = new Map(currentStore.employees.map((e) => [e.id, e]));
+
+  const rawUsers = Array.isArray(rawData.users) ? (rawData.users as Record<string, unknown>[]) : [];
+  const rawEmployees = Array.isArray(rawData.employees)
+    ? (rawData.employees as Record<string, unknown>[])
+    : [];
+  const rawLocations = Array.isArray(rawData.locations)
+    ? (rawData.locations as Record<string, unknown>[])
+    : [];
+  const rawCategories = Array.isArray(rawData.activity_categories)
+    ? (rawData.activity_categories as Record<string, unknown>[])
+    : [];
+  const rawLogs = Array.isArray(rawData.activity_logs)
+    ? (rawData.activity_logs as Record<string, unknown>[])
+    : [];
+  const rawPhotos = Array.isArray(rawData.activity_photos)
+    ? (rawData.activity_photos as Record<string, unknown>[])
+    : [];
+  const rawValidations = Array.isArray(rawData.validations)
+    ? (rawData.validations as Record<string, unknown>[])
+    : [];
+  const rawEvaluations = Array.isArray(rawData.employee_evaluations)
+    ? (rawData.employee_evaluations as Record<string, unknown>[])
+    : [];
+  const rawSchedules = Array.isArray(rawData.work_schedules)
+    ? (rawData.work_schedules as Record<string, unknown>[])
+    : [];
+  const rawAudits = Array.isArray(rawData.audit_logs)
+    ? (rawData.audit_logs as Record<string, unknown>[])
+    : [];
+
+  if (
+    rawUsers.length === 0 &&
+    rawEmployees.length === 0 &&
+    rawLocations.length === 0 &&
+    rawLogs.length === 0
+  ) {
+    return {
+      ok: false,
+      error:
+        'Spreadsheet masih kosong. Klik "Simpan Data Dummy & Akun ke GAS" atau "Kirim Semua Data ke Sheet" terlebih dahulu.',
+    };
+  }
+
+  const users: UserAccount[] =
+    rawUsers.length > 0
+      ? rawUsers
+          .filter((r) => toStr(r.id) && toStr(r.username))
+          .map((r) => {
+            const id = toStr(r.id);
+            const prev = existingUsersById.get(id);
+            const roleStr = toStr(r.role, 'petugas');
+            const role: UserRole =
+              roleStr === 'admin' ||
+              roleStr === 'pic' ||
+              roleStr === 'kapustu' ||
+              roleStr === 'petugas'
+                ? roleStr
+                : 'petugas';
+            return {
+              id,
+              username: toStr(r.username),
+              passwordHash:
+                toStr(r.passwordHash) || prev?.passwordHash || hashPasswordSync('pjlp123'),
+              role,
+              fullName: toStr(r.fullName, toStr(r.username)),
+              employeeId: toStr(r.employeeId) || undefined,
+              isActive: toBool(r.isActive, true),
+              createdAt: toStr(r.createdAt, prev?.createdAt || nowISO),
+              updatedAt: toStr(r.updatedAt, nowISO),
+              isDemo: toBool(r.isDemo, isDemo),
+            };
+          })
+      : currentStore.users;
+
+  // Ensure the active admin user remains accessible so they are not locked out mid-session
+  if (!users.some((u) => u.id === session.userId && u.isActive)) {
+    const activeAdmin = currentStore.users.find((u) => u.id === session.userId);
+    if (activeAdmin) users.unshift(activeAdmin);
+  }
+
+  const employees: Employee[] =
+    rawEmployees.length > 0
+      ? rawEmployees
+          .filter((r) => toStr(r.id) && toStr(r.fullName))
+          .map((r) => {
+            const id = toStr(r.id);
+            const prev = existingEmpsById.get(id);
+            const cat = toStr(r.category, 'keamanan');
+            const category: Employee['category'] =
+              cat === 'keamanan' || cat === 'kebersihan' || cat === 'manajemen'
+                ? cat
+                : 'keamanan';
+            return {
+              id,
+              employeeCode: toStr(r.employeeCode, id),
+              internalIdNumber: toStr(r.internalIdNumber),
+              fullName: toStr(r.fullName),
+              category,
+              position: toStr(r.position),
+              locationId: toStr(r.locationId, currentStore.locations[0]?.id || ''),
+              picId: toStr(r.picId) || undefined,
+              kapustuId: toStr(r.kapustuId) || undefined,
+              userId: toStr(r.userId) || undefined,
+              phone: toStr(r.phone) || undefined,
+              photoDataUrl: toStr(r.photoDataUrl) || prev?.photoDataUrl,
+              dateOfBirth: toStr(r.dateOfBirth) || undefined,
+              placeOfBirth: toStr(r.placeOfBirth) || undefined,
+              bankAccountNumber: toStr(r.bankAccountNumber) || undefined,
+              employmentStatus: toStr(r.employmentStatus) || undefined,
+              address: toStr(r.address) || undefined,
+              npwp: toStr(r.npwp) || undefined,
+              nik: toStr(r.nik) || undefined,
+              isActive: toBool(r.isActive, true),
+              createdAt: toStr(r.createdAt, prev?.createdAt || nowISO),
+              updatedAt: toStr(r.updatedAt, nowISO),
+              isDemo: toBool(r.isDemo, isDemo),
+            };
+          })
+      : currentStore.employees;
+
+  const locations: LocationItem[] =
+    rawLocations.length > 0
+      ? rawLocations
+          .filter((r) => toStr(r.id) && toStr(r.name))
+          .map((r) => ({
+            id: toStr(r.id),
+            code: toStr(r.code),
+            name: toStr(r.name),
+            islandArea: toStr(r.islandArea),
+            address: toStr(r.address),
+            isActive: toBool(r.isActive, true),
+            createdAt: toStr(r.createdAt, nowISO),
+            isDemo: toBool(r.isDemo, isDemo),
+          }))
+      : currentStore.locations;
+
+  const activity_categories: ActivityCategory[] =
+    rawCategories.length > 0
+      ? rawCategories
+          .filter((r) => toStr(r.id) && toStr(r.name))
+          .map((r) => ({
+            id: toStr(r.id),
+            code: toStr(r.code),
+            name: toStr(r.name),
+            workerCategory:
+              toStr(r.workerCategory) === 'kebersihan' ? 'kebersihan' : 'keamanan',
+            description: toStr(r.description),
+            isActive: toBool(r.isActive, true),
+            createdAt: toStr(r.createdAt, nowISO),
+            isDemo: toBool(r.isDemo, isDemo),
+          }))
+      : currentStore.activity_categories;
+
+  const locNameMap = new Map(locations.map((l) => [l.id, l.name]));
+  const catNameMap = new Map(activity_categories.map((c) => [c.id, c.name]));
+
+  const activity_logs: ActivityLog[] =
+    rawLogs.length > 0
+      ? rawLogs
+          .filter((r) => toStr(r.id) && toStr(r.employeeId))
+          .map((r) => {
+            const locId = toStr(r.locationId);
+            const catId = toStr(r.categoryId);
+            const statusStr = toStr(r.status, 'draft') as ActivityLog['status'];
+            return {
+              id: toStr(r.id),
+              employeeId: toStr(r.employeeId),
+              employeeName: toStr(r.employeeName),
+              workerCategory:
+                toStr(r.workerCategory) === 'kebersihan' ? 'kebersihan' : 'keamanan',
+              locationId: locId,
+              locationName: toStr(r.locationName, locNameMap.get(locId) || ''),
+              picId: toStr(r.picId) || undefined,
+              kapustuId: toStr(r.kapustuId) || undefined,
+              date: toStr(r.date).slice(0, 10),
+              categoryId: catId,
+              categoryName: toStr(r.categoryName, catNameMap.get(catId) || ''),
+              startTime: toStr(r.startTime, '07:00').slice(0, 5),
+              endTime: toStr(r.endTime, '12:00').slice(0, 5),
+              crossesMidnight: toBool(r.crossesMidnight, false),
+              durationMinutes: toNum(r.durationMinutes, 0),
+              description: toStr(r.description),
+              workResult: toStr(r.workResult),
+              photoIds: toStringArray(r.photoIds),
+              status: statusStr,
+              isLocked: toBool(r.isLocked, statusStr === 'approved'),
+              lastValidationId: toStr(r.lastValidationId) || undefined,
+              validatorName: toStr(r.validatorName) || undefined,
+              validatedAt: toStr(r.validatedAt) || undefined,
+              picNotes: toStr(r.picNotes) || undefined,
+              taskComplianceScore:
+                r.taskComplianceScore !== '' && r.taskComplianceScore !== undefined
+                  ? toNum(r.taskComplianceScore)
+                  : undefined,
+              qualityScore:
+                r.qualityScore !== '' && r.qualityScore !== undefined
+                  ? toNum(r.qualityScore)
+                  : undefined,
+              correctionCount: toNum(r.correctionCount, 0),
+              lastCorrectionReason: toStr(r.lastCorrectionReason) || undefined,
+              submittedAt: toStr(r.submittedAt) || undefined,
+              createdAt: toStr(r.createdAt, nowISO),
+              updatedAt: toStr(r.updatedAt, nowISO),
+              isDemo: toBool(r.isDemo, isDemo),
+            };
+          })
+      : currentStore.activity_logs;
+
+  const existingPhotosById = new Map(currentStore.activity_photos.map((p) => [p.id, p]));
+  const activity_photos: ActivityPhoto[] =
+    rawPhotos.length > 0
+      ? rawPhotos
+          .filter((r) => toStr(r.id))
+          .map((r) => {
+            const id = toStr(r.id);
+            const prev = existingPhotosById.get(id);
+            return {
+              id,
+              activityLogId: toStr(r.activityLogId),
+              employeeId: toStr(r.employeeId),
+              fileName: toStr(r.fileName, 'foto_bukti.jpg'),
+              mimeType: toStr(r.mimeType, 'image/jpeg'),
+              dataUrl: toStr(r.dataUrl) || prev?.dataUrl || '',
+              sizeBytes: toNum(r.sizeBytes, 0),
+              originalSizeBytes:
+                r.originalSizeBytes !== '' && r.originalSizeBytes !== undefined
+                  ? toNum(r.originalSizeBytes)
+                  : undefined,
+              uploadedAt: toStr(r.uploadedAt, nowISO),
+              isDemo: toBool(r.isDemo, isDemo),
+            };
+          })
+          .filter((p) => Boolean(p.dataUrl))
+      : currentStore.activity_photos;
+
+  const validations: ValidationRecord[] =
+    rawValidations.length > 0
+      ? rawValidations
+          .filter((r) => toStr(r.id) && toStr(r.activityLogId))
+          .map((r) => ({
+            id: toStr(r.id),
+            activityLogId: toStr(r.activityLogId),
+            employeeId: toStr(r.employeeId),
+            validatorId: toStr(r.validatorId),
+            validatorName: toStr(r.validatorName),
+            decision: (toStr(r.decision, 'approved') as ValidationDecision),
+            notes: toStr(r.notes),
+            taskComplianceScore: toNum(r.taskComplianceScore, 80),
+            qualityScore: toNum(r.qualityScore, 80),
+            validatedAt: toStr(r.validatedAt, nowISO),
+            isDemo: toBool(r.isDemo, isDemo),
+          }))
+      : currentStore.validations;
+
+  const employee_evaluations: EmployeeEvaluation[] =
+    rawEvaluations.length > 0
+      ? rawEvaluations
+          .filter((r) => toStr(r.id) && toStr(r.employeeId))
+          .map((r) => {
+            const disiplin = toNum(r.disiplinKehadiran, 80);
+            const tanggungJawab = toNum(r.tanggungJawabPenyelesaian, 80);
+            const kepatuhan = toNum(r.kepatuhanKewajibanLarangan, 80);
+            const avg =
+              toNum(r.averageScore) ||
+              Math.round(((disiplin + tanggungJawab + kepatuhan) / 3) * 10) / 10;
+            const evalRoleStr = toStr(r.evaluatorRole, 'pic');
+            return {
+              id: toStr(r.id),
+              employeeId: toStr(r.employeeId),
+              employeeName: toStr(r.employeeName),
+              workerCategory:
+                toStr(r.workerCategory) === 'kebersihan' ? 'kebersihan' : 'keamanan',
+              locationId: toStr(r.locationId),
+              locationName: toStr(r.locationName),
+              periodMonth: toStr(r.periodMonth, getJakartaCurrentMonth()),
+              evaluationDate: toStr(r.evaluationDate).slice(0, 10),
+              evaluatorId: toStr(r.evaluatorId),
+              evaluatorName: toStr(r.evaluatorName),
+              evaluatorRole:
+                evalRoleStr === 'admin' || evalRoleStr === 'kapustu' ? evalRoleStr : 'pic',
+              disiplinKehadiran: disiplin,
+              disiplinStatus: getEvaluationCategoryStatus(disiplin),
+              tanggungJawabPenyelesaian: tanggungJawab,
+              tanggungJawabStatus: getEvaluationCategoryStatus(tanggungJawab),
+              kepatuhanKewajibanLarangan: kepatuhan,
+              kepatuhanStatus: getEvaluationCategoryStatus(kepatuhan),
+              averageScore: avg,
+              overallStatus: getEvaluationCategoryStatus(avg),
+              notes: toStr(r.notes),
+              createdAt: toStr(r.createdAt, nowISO),
+              updatedAt: toStr(r.updatedAt, nowISO),
+              isDemo: toBool(r.isDemo, isDemo),
+            };
+          })
+      : currentStore.employee_evaluations || [];
+
+  const work_schedules: WorkSchedule[] =
+    rawSchedules.length > 0
+      ? rawSchedules
+          .filter((r) => toStr(r.id) && toStr(r.employeeId))
+          .map((r) => ({
+            id: toStr(r.id),
+            employeeId: toStr(r.employeeId),
+            date: toStr(r.date).slice(0, 10),
+            status: toStr(r.status, 'scheduled') as ScheduleStatus,
+            shiftStart: toStr(r.shiftStart) || undefined,
+            shiftEnd: toStr(r.shiftEnd) || undefined,
+            note: toStr(r.note) || undefined,
+            updatedBy: toStr(r.updatedBy),
+            updatedAt: toStr(r.updatedAt, nowISO),
+            isDemo: toBool(r.isDemo, isDemo),
+          }))
+      : currentStore.work_schedules;
+
+  const audit_logs: AuditLog[] =
+    rawAudits.length > 0
+      ? rawAudits
+          .filter((r) => toStr(r.id))
+          .map((r) => {
+            const roleStr = toStr(r.actorRole, 'admin');
+            return {
+              id: toStr(r.id),
+              actorId: toStr(r.actorId),
+              actorName: toStr(r.actorName),
+              actorRole: (roleStr === 'pic' || roleStr === 'kapustu' || roleStr === 'petugas'
+                ? roleStr
+                : 'admin') as UserRole,
+              action: (toStr(r.action, 'UPDATE') as AuditLog['action']),
+              collection: toStr(r.collection),
+              targetId: toStr(r.targetId),
+              summary: toStr(r.summary),
+              details: toStr(r.details) || undefined,
+              timestamp: toStr(r.timestamp, nowISO),
+              isDemo: toBool(r.isDemo, isDemo),
+            };
+          })
+      : currentStore.audit_logs;
+
+  const rawSettings =
+    rawData.app_settings && typeof rawData.app_settings === 'object'
+      ? (rawData.app_settings as Record<string, unknown>)
+      : null;
+  const mergedSettings: AppSettings = rawSettings
+    ? {
+        ...currentStore.app_settings,
+        institutionName: toStr(rawSettings.institutionName, currentStore.app_settings.institutionName),
+        institutionSubheader: toStr(
+          rawSettings.institutionSubheader,
+          currentStore.app_settings.institutionSubheader
+        ),
+        institutionAddress: toStr(
+          rawSettings.institutionAddress,
+          currentStore.app_settings.institutionAddress
+        ),
+        institutionContact: toStr(
+          rawSettings.institutionContact,
+          currentStore.app_settings.institutionContact
+        ),
+        headOfPuskesmasName: toStr(
+          rawSettings.headOfPuskesmasName,
+          currentStore.app_settings.headOfPuskesmasName
+        ),
+        headOfPuskesmasNip: toStr(
+          rawSettings.headOfPuskesmasNip,
+          currentStore.app_settings.headOfPuskesmasNip
+        ),
+        headOfAdminName: toStr(rawSettings.headOfAdminName, currentStore.app_settings.headOfAdminName),
+        headOfAdminNip: toStr(rawSettings.headOfAdminNip, currentStore.app_settings.headOfAdminNip),
+        logoJayaRaya: toStr(rawSettings.logoJayaRaya) || currentStore.app_settings.logoJayaRaya,
+        logoKesehatan: toStr(rawSettings.logoKesehatan) || currentStore.app_settings.logoKesehatan,
+        weights:
+          rawSettings.weights && typeof rawSettings.weights === 'object'
+            ? (rawSettings.weights as AppSettings['weights'])
+            : currentStore.app_settings.weights,
+        spreadsheetConfig: currentStore.app_settings.spreadsheetConfig,
+        updatedAt: nowISO,
+      }
+    : currentStore.app_settings;
+
+  const msg = `Berhasil menerapkan ${users.length} akun, ${employees.length} pegawai, ${locations.length} lokasi, dan ${activity_logs.length} jurnal dari Google Apps Script.`;
+
+  const baseStore: DatasetStore = {
+    ...currentStore,
+    users,
+    employees,
+    locations,
+    activity_categories,
+    activity_logs,
+    activity_photos,
+    validations,
+    employee_evaluations,
+    work_schedules,
+    audit_logs: appendAudit(
+      { ...currentStore, audit_logs },
+      { id: session.userId, name: session.fullName, role: session.role },
+      'SHEETS_SYNC',
+      'database',
+      currentStore.app_settings.spreadsheetConfig?.spreadsheetId || 'spreadsheet',
+      msg
+    ),
+    app_settings: mergedSettings,
+  };
+
+  const finalStore = recomputeCurrentMonthScores(baseStore);
+  await saveDataset(finalStore);
+  return { ok: true, store: finalStore, message: msg };
 }
 
 export async function restoreDatabaseFromBackup(

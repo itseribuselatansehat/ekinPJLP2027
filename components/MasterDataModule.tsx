@@ -37,11 +37,13 @@ import {
   WorkerCategory,
 } from '@/lib/types';
 import {
+  applyPulledSpreadsheetData,
   compressLogoFile,
   formatBytes,
   normalizeLogoUrl,
   restoreDatabaseFromBackup,
   syncDatabaseWithSpreadsheet,
+  syncDemoSeedWithSpreadsheet,
   toggleAccountStatus,
   updateAppSettings,
   updateSpreadsheetConfig,
@@ -146,7 +148,10 @@ export default function MasterDataModule() {
     () => store?.app_settings.spreadsheetConfig || { ...DEFAULT_SPREADSHEET_CONFIG }
   );
   const [copiedCodeGs, setCopiedCodeGs] = useState(false);
-  const [sheetBusy, setSheetBusy] = useState<'ping' | 'sync' | 'pull' | 'save' | null>(null);
+  const [sheetBusy, setSheetBusy] = useState<
+    'ping' | 'sync' | 'seedDemo' | 'pull' | 'apply' | 'save' | null
+  >(null);
+  const [lastPulledData, setLastPulledData] = useState<Record<string, unknown> | null>(null);
   const [sheetTestResult, setSheetTestResult] = useState<{
     ok: boolean;
     message: string;
@@ -549,6 +554,30 @@ export default function MasterDataModule() {
     notify('success', res.message);
   };
 
+  const handleSeedDemoToSpreadsheet = async () => {
+    if (!sheetDraft.webAppUrl.trim()) {
+      notify('error', 'Masukkan URL Web App Google Apps Script (/exec) terlebih dahulu.');
+      return;
+    }
+    setSheetBusy('seedDemo');
+    setSheetTestResult(null);
+    const res = await syncDemoSeedWithSpreadsheet(store, session, sheetDraft);
+    setSheetBusy(null);
+    if (!res.ok) {
+      setSheetTestResult({ ok: false, message: res.error });
+      notify('error', res.error);
+      return;
+    }
+    updateStore(res.store);
+    setSheetDraft(res.store.app_settings.spreadsheetConfig || sheetDraft);
+    setSheetTestResult({
+      ok: true,
+      message: res.message,
+      pullCounts: res.counts,
+    });
+    notify('success', res.message);
+  };
+
   const handlePullFromSpreadsheet = async () => {
     if (!sheetDraft.webAppUrl.trim()) {
       notify('error', 'Masukkan URL Web App Google Apps Script (/exec) terlebih dahulu.');
@@ -556,6 +585,7 @@ export default function MasterDataModule() {
     }
     setSheetBusy('pull');
     setSheetTestResult(null);
+    setLastPulledData(null);
     const res = await callSpreadsheetBridge({
       webAppUrl: sheetDraft.webAppUrl.trim(),
       apiKey: sheetDraft.apiKey.trim(),
@@ -568,22 +598,40 @@ export default function MasterDataModule() {
       notify('error', msg);
       return;
     }
-    const payload = (res.data || {}) as Record<string, unknown[]>;
+    const payload = (res.data || {}) as Record<string, unknown>;
+    setLastPulledData(payload);
+    const countOf = (key: string) => (Array.isArray(payload[key]) ? payload[key].length : 0);
     const pullCounts = {
-      Lokasi_Kerja: Array.isArray(payload.locations) ? payload.locations.length : 0,
-      Katalog_Aktivitas: Array.isArray(payload.activity_categories)
-        ? payload.activity_categories.length
-        : 0,
-      Jurnal_Aktivitas: Array.isArray(payload.activity_logs) ? payload.activity_logs.length : 0,
-      Validasi_PIC_Kapustu: Array.isArray(payload.validations) ? payload.validations.length : 0,
-      Penilaian_Pegawai: Array.isArray(payload.employee_evaluations)
-        ? payload.employee_evaluations.length
-        : 0,
-      Jadwal_Kerja: Array.isArray(payload.work_schedules) ? payload.work_schedules.length : 0,
+      Akun_Pengguna: countOf('users'),
+      Pegawai_PJLP: countOf('employees'),
+      Lokasi_Kerja: countOf('locations'),
+      Katalog_Aktivitas: countOf('activity_categories'),
+      Jurnal_Aktivitas: countOf('activity_logs'),
+      Foto_Bukti: countOf('activity_photos'),
+      Validasi_PIC_Kapustu: countOf('validations'),
+      Penilaian_Pegawai: countOf('employee_evaluations'),
+      Jadwal_Kerja: countOf('work_schedules'),
+      Log_Audit: countOf('audit_logs'),
     };
-    const msg = 'Berhasil membaca struktur & isi sheet dari Google Spreadsheet.';
+    const msg =
+      'Berhasil membaca isi sheet dari Google Spreadsheet. Klik "Terapkan ke Aplikasi" untuk memuat akun & data dari GAS.';
     setSheetTestResult({ ok: true, message: msg, pullCounts });
-    notify('success', msg);
+    notify('success', 'Berhasil membaca struktur & isi sheet dari Google Spreadsheet.');
+  };
+
+  const handleApplyPulledData = async () => {
+    if (!lastPulledData) return;
+    setSheetBusy('apply');
+    const res = await applyPulledSpreadsheetData(store, session, lastPulledData);
+    setSheetBusy(null);
+    if (!res.ok) {
+      setSheetTestResult({ ok: false, message: res.error });
+      notify('error', res.error);
+      return;
+    }
+    updateStore(res.store);
+    setSheetTestResult({ ok: true, message: res.message });
+    notify('success', res.message);
   };
 
   const handleCopyCodeGs = async () => {
@@ -1161,7 +1209,7 @@ export default function MasterDataModule() {
 
             {sheetTestResult && (
               <div
-                className={`p-3 rounded-lg border text-xs space-y-1.5 ${
+                className={`p-3 rounded-lg border text-xs space-y-2 ${
                   sheetTestResult.ok
                     ? 'bg-[#F0FDFA] border-[#99F6E4] text-[#0F766E]'
                     : 'bg-red-50 border-red-200 text-red-800'
@@ -1176,6 +1224,21 @@ export default function MasterDataModule() {
                       </div>
                     ))}
                   </div>
+                )}
+                {sheetTestResult.ok && lastPulledData && (
+                  <button
+                    type="button"
+                    disabled={sheetBusy !== null}
+                    onClick={handleApplyPulledData}
+                    className="h-8 px-3 bg-[#0F1E3D] hover:bg-[#172B54] text-white text-[11px] font-semibold rounded-lg inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>
+                      {sheetBusy === 'apply'
+                        ? 'Menerapkan...'
+                        : 'Terapkan Akun & Data dari GAS ke Aplikasi'}
+                    </span>
+                  </button>
                 )}
               </div>
             )}
@@ -1211,6 +1274,19 @@ export default function MasterDataModule() {
               <button
                 type="button"
                 disabled={sheetBusy !== null}
+                onClick={handleSeedDemoToSpreadsheet}
+                className="h-9 px-3.5 bg-amber-600 hover:bg-amber-700 text-white font-semibold rounded-lg inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+              >
+                <Database className="w-3.5 h-3.5" />
+                <span>
+                  {sheetBusy === 'seedDemo'
+                    ? 'Menyimpan Dummy...'
+                    : 'Simpan Data Dummy & Akun ke GAS'}
+                </span>
+              </button>
+              <button
+                type="button"
+                disabled={sheetBusy !== null}
                 onClick={handlePullFromSpreadsheet}
                 className="h-9 px-3.5 bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 font-semibold rounded-lg inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
               >
@@ -1228,8 +1304,10 @@ export default function MasterDataModule() {
                   Skrip Backend Google Apps Script (<span className="font-mono">Code.gs</span>)
                 </h2>
                 <p className="text-slate-500 mt-0.5">
-                  Otomatis membentuk 9 tab sheet termasuk{' '}
-                  <span className="font-mono">Penilaian_Pegawai</span> &amp;{' '}
+                  Otomatis membentuk 11 tab sheet termasuk{' '}
+                  <span className="font-mono">Akun_Pengguna</span>,{' '}
+                  <span className="font-mono">Pegawai_PJLP</span>,{' '}
+                  <span className="font-mono">Foto_Bukti</span> &amp;{' '}
                   <span className="font-mono">Jurnal_Aktivitas</span>
                 </p>
               </div>
@@ -1270,12 +1348,21 @@ export default function MasterDataModule() {
                 </li>
                 <li>
                   Klik <strong>Terapkan (Deploy) → Deployment Baru → Aplikasi Web</strong>. Setel{' '}
-                  <em>Jalankan sebagai: Saya</em> dan <em>Yang memiliki akses: Siapa saja</em>.
+                  <em>Jalankan sebagai: Saya</em> dan{' '}
+                  <strong><em>Yang memiliki akses: Siapa saja (Anyone)</em></strong> (wajib agar tidak
+                  muncul error <span className="font-mono">&lt;!DOCTYPE</span>).
                 </li>
                 <li>
                   Salin URL <span className="font-mono">/exec</span> hasil deploy ke kolom{' '}
-                  <strong>URL Web App</strong> di sebelah kiri lalu tekan{' '}
-                  <strong>Uji Koneksi</strong> dan <strong>Kirim Semua Data ke Sheet</strong>.
+                  <strong>URL Web App</strong> di sebelah kiri, lalu tekan{' '}
+                  <strong>Uji Koneksi (Ping)</strong> dan{' '}
+                  <strong>Simpan Data Dummy &amp; Akun ke GAS</strong> (atau jalankan fungsi{' '}
+                  <span className="font-mono">seedDummyDanAkun</span> langsung dari editor Apps
+                  Script).
+                </li>
+                <li>
+                  Setiap kali memperbarui <span className="font-mono">Code.gs</span>, pilih{' '}
+                  <strong>Kelola Deployment → Edit → Versi Baru</strong> agar perubahan aktif.
                 </li>
               </ol>
             </div>

@@ -1,15 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { validateAppsScriptUrl } from '@/lib/sheets';
 
-function isValidAppsScriptUrl(raw: string): boolean {
-  try {
-    const u = new URL(raw);
-    return (
-      u.protocol === 'https:' &&
-      (u.hostname === 'script.google.com' || u.hostname === 'script.googleusercontent.com')
-    );
-  } catch {
-    return false;
-  }
+function isHtmlBody(text: string, contentType: string | null): boolean {
+  const trimmed = text.trimStart().toLowerCase();
+  if (contentType && contentType.toLowerCase().includes('text/html')) return true;
+  return trimmed.startsWith('<!doctype') || trimmed.startsWith('<html') || trimmed.startsWith('<');
 }
 
 export async function POST(req: NextRequest) {
@@ -17,19 +12,23 @@ export async function POST(req: NextRequest) {
     const body = await req.json();
     const { webAppUrl, apiKey, action, data } = body || {};
 
-    if (!webAppUrl || typeof webAppUrl !== 'string' || !isValidAppsScriptUrl(webAppUrl)) {
+    if (!webAppUrl || typeof webAppUrl !== 'string') {
       return NextResponse.json(
         {
           ok: false,
-          error:
-            'URL Web App Google Apps Script tidak valid. Harus diawali https://script.google.com/macros/s/...',
+          error: 'URL Web App Google Apps Script (/exec) wajib diisi.',
         },
         { status: 400 }
       );
     }
 
+    const validated = validateAppsScriptUrl(webAppUrl);
+    if (!validated.ok) {
+      return NextResponse.json({ ok: false, error: validated.error }, { status: 400 });
+    }
+
     if (action === 'ping' || action === 'pullAll') {
-      const target = new URL(webAppUrl);
+      const target = new URL(validated.url);
       target.searchParams.set('action', action);
       if (apiKey) {
         target.searchParams.set('token', String(apiKey));
@@ -40,6 +39,16 @@ export async function POST(req: NextRequest) {
         cache: 'no-store',
       });
       const text = await res.text();
+      if (isHtmlBody(text, res.headers.get('content-type'))) {
+        return NextResponse.json(
+          {
+            ok: false,
+            error:
+              'Google Apps Script mengembalikan halaman HTML, bukan JSON. Pastikan Web App di-deploy dengan akses "Siapa saja (Anyone)", URL berakhiran /exec, dan sudah diperbarui ke Versi Baru.',
+          },
+          { status: 502 }
+        );
+      }
       try {
         const parsed = JSON.parse(text);
         return NextResponse.json(parsed);
@@ -48,25 +57,35 @@ export async function POST(req: NextRequest) {
           {
             ok: false,
             error:
-              'Respons dari Apps Script bukan JSON. Pastikan Web App di-deploy dengan akses "Anyone" (Siapa saja).',
+              'Respons dari Apps Script bukan JSON valid. Pastikan Web App di-deploy dengan akses "Anyone" (Siapa saja).',
           },
           { status: 502 }
         );
       }
     }
 
-    if (action === 'syncAll') {
-      const res = await fetch(webAppUrl, {
+    if (action === 'syncAll' || action === 'seedDemo') {
+      const res = await fetch(validated.url, {
         method: 'POST',
         redirect: 'follow',
         headers: { 'Content-Type': 'text/plain;charset=utf-8' },
         body: JSON.stringify({
-          action: 'syncAll',
+          action,
           token: apiKey || '',
           data: data || {},
         }),
       });
       const text = await res.text();
+      if (isHtmlBody(text, res.headers.get('content-type'))) {
+        return NextResponse.json(
+          {
+            ok: false,
+            error:
+              'Google Apps Script mengembalikan halaman HTML, bukan JSON. Pastikan Web App di-deploy dengan "Yang memiliki akses: Siapa saja (Anyone)" dan izin Spreadsheet sudah disetujui.',
+          },
+          { status: 502 }
+        );
+      }
       try {
         const parsed = JSON.parse(text);
         return NextResponse.json(parsed);

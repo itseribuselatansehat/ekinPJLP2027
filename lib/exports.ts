@@ -74,6 +74,44 @@ async function resolvePhotoToJpegDataUrl(
   });
 }
 
+/**
+ * Resolve an institutional logo URL/dataURL into a transparent PNG dataURL for crisp PDF letterheads.
+ */
+async function resolveLogoToPngDataUrl(
+  src?: string,
+  maxSize = 320
+): Promise<{ dataUrl: string; width: number; height: number } | null> {
+  if (!src || typeof window === 'undefined') return null;
+
+  return new Promise((resolve) => {
+    const img = new window.Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      try {
+        const ratio = Math.min(1, maxSize / img.width, maxSize / img.height);
+        const w = Math.max(1, Math.round(img.width * ratio));
+        const h = Math.max(1, Math.round(img.height * ratio));
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(null);
+          return;
+        }
+        ctx.clearRect(0, 0, w, h);
+        ctx.drawImage(img, 0, 0, w, h);
+        const dataUrl = canvas.toDataURL('image/png');
+        resolve({ dataUrl, width: w, height: h });
+      } catch {
+        resolve(null);
+      }
+    };
+    img.onerror = () => resolve(null);
+    img.src = src;
+  });
+}
+
 export function exportActivitiesToExcel(params: {
   fileName: string;
   sheetTitle: string;
@@ -239,7 +277,50 @@ export async function generateOfficialPDF(params: {
   const pageHeight = doc.internal.pageSize.getHeight();
   let y = 14;
 
-  // Kop Instansi Resmi
+  // Resolve letterhead logos (Jaya Raya left, Kesehatan right)
+  const [logoLeft, logoRight] = await Promise.all([
+    resolveLogoToPngDataUrl(settings.logoJayaRaya),
+    resolveLogoToPngDataUrl(settings.logoKesehatan),
+  ]);
+
+  const logoBoxSize = 18;
+  const logoTopY = 10;
+  if (logoLeft) {
+    const ratio = Math.min(logoBoxSize / logoLeft.width, logoBoxSize / logoLeft.height);
+    const dw = Math.max(1, logoLeft.width * ratio);
+    const dh = Math.max(1, logoLeft.height * ratio);
+    try {
+      doc.addImage(
+        logoLeft.dataUrl,
+        'PNG',
+        14 + (logoBoxSize - dw) / 2,
+        logoTopY + (logoBoxSize - dh) / 2,
+        dw,
+        dh
+      );
+    } catch {
+      // ignore invalid logo
+    }
+  }
+  if (logoRight) {
+    const ratio = Math.min(logoBoxSize / logoRight.width, logoBoxSize / logoRight.height);
+    const dw = Math.max(1, logoRight.width * ratio);
+    const dh = Math.max(1, logoRight.height * ratio);
+    try {
+      doc.addImage(
+        logoRight.dataUrl,
+        'PNG',
+        pageWidth - 14 - logoBoxSize + (logoBoxSize - dw) / 2,
+        logoTopY + (logoBoxSize - dh) / 2,
+        dw,
+        dh
+      );
+    } catch {
+      // ignore invalid logo
+    }
+  }
+
+  // Kop Instansi Resmi (centered cleanly between the two logos)
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(10);
   doc.setTextColor(15, 30, 61);
@@ -256,7 +337,7 @@ export async function generateOfficialPDF(params: {
   doc.text(settings.institutionAddress, pageWidth / 2, y, { align: 'center' });
   y += 4;
   doc.text(settings.institutionContact, pageWidth / 2, y, { align: 'center' });
-  y += 3;
+  y = Math.max(y + 3, logoTopY + logoBoxSize + 2);
 
   // Double institutional divider line
   doc.setDrawColor(15, 30, 61);

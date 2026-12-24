@@ -300,6 +300,8 @@ export interface AppSettings {
   headOfPuskesmasNip: string;
   headOfAdminName: string;
   headOfAdminNip: string;
+  logoJayaRaya?: string; // Data URL or image URL for left letterhead logo (Jaya Raya)
+  logoKesehatan?: string; // Data URL or image URL for right letterhead logo (Kesehatan)
   weights: ScoringWeights;
   spreadsheetConfig?: SpreadsheetConfig;
   updatedAt: string;

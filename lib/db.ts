@@ -315,6 +315,94 @@ export function formatBytes(bytes: number): string {
 }
 
 /**
+ * Resize an uploaded institutional logo while preserving PNG transparency
+ * for sharp rendering on PDF letterheads.
+ */
+export function compressLogoFile(file: File, maxSize = 320): Promise<{
+  dataUrl: string;
+  sizeBytes: number;
+  originalSizeBytes: number;
+}> {
+  return new Promise((resolve, reject) => {
+    if (!file.type.startsWith('image/')) {
+      reject(new Error('File logo harus berupa gambar (PNG, JPG, WebP, atau SVG).'));
+      return;
+    }
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Gagal membaca file logo.'));
+    reader.onload = () => {
+      const img = new window.Image();
+      img.onerror = () => reject(new Error('Format gambar logo tidak dapat diproses.'));
+      img.onload = () => {
+        const ratio = Math.min(1, maxSize / img.width, maxSize / img.height);
+        const w = Math.max(1, Math.round(img.width * ratio));
+        const h = Math.max(1, Math.round(img.height * ratio));
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve({
+            dataUrl: reader.result as string,
+            sizeBytes: file.size,
+            originalSizeBytes: file.size,
+          });
+          return;
+        }
+        ctx.clearRect(0, 0, w, h);
+        ctx.drawImage(img, 0, 0, w, h);
+        const dataUrl = canvas.toDataURL('image/png');
+        const base64Len = dataUrl.includes(',') ? dataUrl.split(',')[1].length : dataUrl.length;
+        const sizeBytes = Math.round((base64Len * 3) / 4);
+        resolve({ dataUrl, sizeBytes, originalSizeBytes: file.size });
+      };
+      img.src = reader.result as string;
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+/**
+ * Normalize a direct image URL or Google Drive file link for logo display.
+ * Warns when a Google Drive folder link/ID is pasted instead of a direct image file.
+ */
+export function normalizeLogoUrl(raw: string): { url: string; warning?: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { url: '' };
+  if (trimmed.startsWith('data:image/') || trimmed.startsWith('/')) {
+    return { url: trimmed };
+  }
+  if (
+    trimmed.includes('/drive/folders/') ||
+    trimmed === '1XxJujvKp8Iz8SWOZRlQap0U9hlyEOTRc'
+  ) {
+    return {
+      url: '',
+      warning:
+        'Tautan tersebut adalah folder Google Drive, bukan file gambar. Silakan unggah file PNG/JPG logo langsung atau tempel link file gambar masing-masing logo.',
+    };
+  }
+  const fileMatch = trimmed.match(/\/file\/d\/([a-zA-Z0-9_-]+)/);
+  if (fileMatch?.[1]) {
+    return { url: `https://drive.google.com/thumbnail?id=${fileMatch[1]}&sz=w400` };
+  }
+  const idMatch = trimmed.match(/[?&]id=([a-zA-Z0-9_-]+)/);
+  if (trimmed.includes('drive.google.com') && idMatch?.[1]) {
+    return { url: `https://drive.google.com/thumbnail?id=${idMatch[1]}&sz=w400` };
+  }
+  if (/^[a-zA-Z0-9_-]{20,}$/.test(trimmed)) {
+    return { url: `https://drive.google.com/thumbnail?id=${trimmed}&sz=w400` };
+  }
+  if (/^https?:\/\//i.test(trimmed)) {
+    return { url: trimmed };
+  }
+  return {
+    url: trimmed,
+    warning: 'Gunakan file gambar (PNG/JPG) atau URL gambar yang diawali https://',
+  };
+}
+
+/**
  * Automatically compress an uploaded image File into a small JPEG dataURL
  * to save mobile bandwidth and local storage.
  */

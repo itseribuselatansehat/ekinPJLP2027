@@ -521,15 +521,39 @@ export default function ReportsModule() {
       {/* Printable Official Document Canvas */}
       <article className="bg-white border border-slate-200 rounded-xl p-6 sm:p-8 space-y-6">
         {/* Official Institutional Letterhead (Kop Instansi) */}
-        <header className="text-center pb-4 border-b-2 border-[#0F1E3D]">
-          <p className="text-xs font-bold tracking-wide text-[#0F1E3D]">
-            {store.app_settings.institutionName}
-          </p>
-          <p className="text-base sm:text-lg font-bold text-[#0F1E3D] mt-0.5">
-            {store.app_settings.institutionSubheader}
-          </p>
-          <p className="text-xs text-slate-600 mt-1">{store.app_settings.institutionAddress}</p>
-          <p className="text-[11px] text-slate-500">{store.app_settings.institutionContact}</p>
+        <header className="pb-4 border-b-2 border-[#0F1E3D] flex items-center justify-between gap-4">
+          <div className="w-14 h-14 sm:w-16 sm:h-16 flex items-center justify-center shrink-0">
+            {store.app_settings.logoJayaRaya && (
+              // eslint-disable-next-line @next/next/no-img-element
+              <img
+                src={store.app_settings.logoJayaRaya}
+                alt="Logo Jaya Raya"
+                referrerPolicy="no-referrer"
+                className="max-w-full max-h-full object-contain"
+              />
+            )}
+          </div>
+          <div className="text-center flex-1 min-w-0">
+            <p className="text-xs font-bold tracking-wide text-[#0F1E3D]">
+              {store.app_settings.institutionName}
+            </p>
+            <p className="text-base sm:text-lg font-bold text-[#0F1E3D] mt-0.5">
+              {store.app_settings.institutionSubheader}
+            </p>
+            <p className="text-xs text-slate-600 mt-1">{store.app_settings.institutionAddress}</p>
+            <p className="text-[11px] text-slate-500">{store.app_settings.institutionContact}</p>
+          </div>
+          <div className="w-14 h-14 sm:w-16 sm:h-16 flex items-center justify-center shrink-0">
+            {store.app_settings.logoKesehatan && (
+              // eslint-disable-next-line @next/next/no-img-element
+              <img
+                src={store.app_settings.logoKesehatan}
+                alt="Logo Kesehatan"
+                referrerPolicy="no-referrer"
+                className="max-w-full max-h-full object-contain"
+              />
+            )}
+          </div>
         </header>
 
         {/* Report Title & Period */}

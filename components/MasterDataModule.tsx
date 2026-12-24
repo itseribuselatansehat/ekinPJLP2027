@@ -24,6 +24,8 @@ import {
   Power,
   Search,
   Database,
+  Trash2,
+  Image as ImageIcon,
 } from 'lucide-react';
 import { useApp } from './AppContext';
 import {
@@ -35,6 +37,9 @@ import {
   WorkerCategory,
 } from '@/lib/types';
 import {
+  compressLogoFile,
+  formatBytes,
+  normalizeLogoUrl,
   restoreDatabaseFromBackup,
   syncDatabaseWithSpreadsheet,
   toggleAccountStatus,
@@ -121,6 +126,19 @@ export default function MasterDataModule() {
   const [headNip, setHeadNip] = useState(store?.app_settings.headOfPuskesmasNip || '');
   const [adminName, setAdminName] = useState(store?.app_settings.headOfAdminName || '');
   const [adminNip, setAdminNip] = useState(store?.app_settings.headOfAdminNip || '');
+  const [logoJayaRaya, setLogoJayaRaya] = useState(store?.app_settings.logoJayaRaya || '');
+  const [logoKesehatan, setLogoKesehatan] = useState(store?.app_settings.logoKesehatan || '');
+  const [logoJayaRayaUrl, setLogoJayaRayaUrl] = useState(
+    store?.app_settings.logoJayaRaya && !store.app_settings.logoJayaRaya.startsWith('data:')
+      ? store.app_settings.logoJayaRaya
+      : ''
+  );
+  const [logoKesehatanUrl, setLogoKesehatanUrl] = useState(
+    store?.app_settings.logoKesehatan && !store.app_settings.logoKesehatan.startsWith('data:')
+      ? store.app_settings.logoKesehatan
+      : ''
+  );
+  const [logoWarning, setLogoWarning] = useState<string | null>(null);
   const [confirmResetDemo, setConfirmResetDemo] = useState(false);
 
   // Google Spreadsheet & Code.gs State
@@ -372,6 +390,47 @@ export default function MasterDataModule() {
     notify('success', `Master aktivitas "${catName}" berhasil disimpan.`);
   };
 
+  const handleLogoFileUpload = async (
+    target: 'jayaRaya' | 'kesehatan',
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setLogoWarning(null);
+    try {
+      const res = await compressLogoFile(file, 320);
+      if (target === 'jayaRaya') {
+        setLogoJayaRaya(res.dataUrl);
+        setLogoJayaRayaUrl('');
+      } else {
+        setLogoKesehatan(res.dataUrl);
+        setLogoKesehatanUrl('');
+      }
+      notify(
+        'success',
+        `Logo ${target === 'jayaRaya' ? 'Jaya Raya' : 'Kesehatan'} berhasil dimuat (${formatBytes(res.sizeBytes)}). Klik Simpan Pengaturan Instansi untuk menerapkan ke semua PDF.`
+      );
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Gagal memproses file logo.');
+    } finally {
+      e.target.value = '';
+    }
+  };
+
+  const handleApplyLogoUrl = (target: 'jayaRaya' | 'kesehatan', raw: string) => {
+    if (target === 'jayaRaya') setLogoJayaRayaUrl(raw);
+    else setLogoKesehatanUrl(raw);
+
+    const parsed = normalizeLogoUrl(raw);
+    if (parsed.warning) {
+      setLogoWarning(parsed.warning);
+      return;
+    }
+    setLogoWarning(null);
+    if (target === 'jayaRaya') setLogoJayaRaya(parsed.url);
+    else setLogoKesehatan(parsed.url);
+  };
+
   const handleSaveInstitutionSettings = async (e: React.FormEvent) => {
     e.preventDefault();
     const res = await updateAppSettings(store, session, {
@@ -384,13 +443,18 @@ export default function MasterDataModule() {
       headOfPuskesmasNip: headNip,
       headOfAdminName: adminName,
       headOfAdminNip: adminNip,
+      logoJayaRaya: logoJayaRaya || undefined,
+      logoKesehatan: logoKesehatan || undefined,
     });
     if (!res.ok) {
       notify('error', res.error);
       return;
     }
     updateStore(res.store);
-    notify('success', 'Pengaturan kop instansi dan pejabat penandatangan berhasil disimpan.');
+    notify(
+      'success',
+      'Pengaturan kop instansi, logo Jaya Raya & Kesehatan, dan pejabat penandatangan berhasil disimpan.'
+    );
   };
 
   const handleDownloadBackup = () => {
@@ -1571,6 +1635,184 @@ export default function MasterDataModule() {
                     onChange={(e) => setAdminNip(e.target.value)}
                     className="w-full h-9 px-3 border border-slate-300 rounded-lg font-mono"
                   />
+                </div>
+              </div>
+
+              {/* Institutional Letterhead Logos for Every PDF Download / Print */}
+              <div className="pt-4 border-t border-slate-200 space-y-3">
+                <div>
+                  <h3 className="text-xs font-bold text-[#0F1E3D] flex items-center gap-1.5">
+                    <ImageIcon className="w-4 h-4 text-[#0D9488]" />
+                    <span>Logo Kop Surat PDF (Jaya Raya &amp; Kesehatan)</span>
+                  </h3>
+                  <p className="text-[11px] text-slate-500 mt-0.5">
+                    Otomatis ditampilkan di kiri &amp; kanan setiap halaman judul laporan PDF dan
+                    hasil cetak. Unggah file PNG/JPG logo langsung (disarankan PNG transparan).
+                  </p>
+                </div>
+
+                {logoWarning && (
+                  <div className="p-2.5 rounded-lg bg-amber-50 border border-amber-200 text-[11px] text-amber-900">
+                    {logoWarning}
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  {/* Logo Jaya Raya (Left) */}
+                  <div className="p-3 rounded-xl border border-slate-200 bg-slate-50/70 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-slate-800">Logo Kiri — Jaya Raya</span>
+                      {logoJayaRaya && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setLogoJayaRaya('');
+                            setLogoJayaRayaUrl('');
+                          }}
+                          className="text-[11px] text-red-600 hover:underline inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                          <span>Hapus</span>
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-3">
+                      <div className="w-14 h-14 rounded-lg border border-dashed border-slate-300 bg-white flex items-center justify-center overflow-hidden shrink-0">
+                        {logoJayaRaya ? (
+                          // eslint-disable-next-line @next/next/no-img-element
+                          <img
+                            src={logoJayaRaya}
+                            alt="Logo Jaya Raya"
+                            referrerPolicy="no-referrer"
+                            className="w-full h-full object-contain p-1"
+                          />
+                        ) : (
+                          <ImageIcon className="w-5 h-5 text-slate-300" />
+                        )}
+                      </div>
+                      <div className="flex-1 space-y-1.5 min-w-0">
+                        <label className="h-8 px-2.5 bg-[#0F1E3D] hover:bg-[#172B54] text-white text-[11px] font-semibold rounded-lg inline-flex items-center gap-1.5 cursor-pointer">
+                          <Upload className="w-3 h-3" />
+                          <span>Upload PNG/JPG</span>
+                          <input
+                            type="file"
+                            accept="image/*"
+                            onChange={(e) => handleLogoFileUpload('jayaRaya', e)}
+                            className="hidden"
+                          />
+                        </label>
+                        <input
+                          type="text"
+                          value={logoJayaRayaUrl}
+                          onChange={(e) => handleApplyLogoUrl('jayaRaya', e.target.value)}
+                          placeholder="Atau tempel URL / ID file gambar Drive"
+                          className="w-full h-8 px-2 text-[11px] bg-white border border-slate-300 rounded-lg"
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Logo Kesehatan (Right) */}
+                  <div className="p-3 rounded-xl border border-slate-200 bg-slate-50/70 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-slate-800">Logo Kanan — Kesehatan</span>
+                      {logoKesehatan && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setLogoKesehatan('');
+                            setLogoKesehatanUrl('');
+                          }}
+                          className="text-[11px] text-red-600 hover:underline inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                          <span>Hapus</span>
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-3">
+                      <div className="w-14 h-14 rounded-lg border border-dashed border-slate-300 bg-white flex items-center justify-center overflow-hidden shrink-0">
+                        {logoKesehatan ? (
+                          // eslint-disable-next-line @next/next/no-img-element
+                          <img
+                            src={logoKesehatan}
+                            alt="Logo Kesehatan"
+                            referrerPolicy="no-referrer"
+                            className="w-full h-full object-contain p-1"
+                          />
+                        ) : (
+                          <ImageIcon className="w-5 h-5 text-slate-300" />
+                        )}
+                      </div>
+                      <div className="flex-1 space-y-1.5 min-w-0">
+                        <label className="h-8 px-2.5 bg-[#0D9488] hover:bg-[#0F766E] text-white text-[11px] font-semibold rounded-lg inline-flex items-center gap-1.5 cursor-pointer">
+                          <Upload className="w-3 h-3" />
+                          <span>Upload PNG/JPG</span>
+                          <input
+                            type="file"
+                            accept="image/*"
+                            onChange={(e) => handleLogoFileUpload('kesehatan', e)}
+                            className="hidden"
+                          />
+                        </label>
+                        <input
+                          type="text"
+                          value={logoKesehatanUrl}
+                          onChange={(e) => handleApplyLogoUrl('kesehatan', e.target.value)}
+                          placeholder="Atau tempel URL / ID file gambar Drive"
+                          className="w-full h-8 px-2 text-[11px] bg-white border border-slate-300 rounded-lg"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Live Mini Preview of Kop Surat */}
+                <div className="p-3 rounded-xl border border-slate-200 bg-white">
+                  <p className="text-[10px] font-semibold text-slate-400 uppercase tracking-wide mb-2">
+                    Pratinjau Kop Surat PDF
+                  </p>
+                  <div className="flex items-center justify-between gap-3 pb-2 border-b-2 border-[#0F1E3D]">
+                    <div className="w-11 h-11 flex items-center justify-center shrink-0">
+                      {logoJayaRaya ? (
+                        // eslint-disable-next-line @next/next/no-img-element
+                        <img
+                          src={logoJayaRaya}
+                          alt="Pratinjau Logo Jaya Raya"
+                          referrerPolicy="no-referrer"
+                          className="max-w-full max-h-full object-contain"
+                        />
+                      ) : (
+                        <span className="text-[9px] text-slate-400 text-center leading-tight">
+                          Jaya Raya
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-center min-w-0 flex-1">
+                      <p className="text-[10px] font-bold text-[#0F1E3D] truncate">
+                        {instName || 'NAMA INSTANSI'}
+                      </p>
+                      <p className="text-xs font-bold text-[#0F1E3D] truncate">
+                        {instSub || 'SUB HEADER INSTANSI'}
+                      </p>
+                      <p className="text-[9px] text-slate-500 truncate">{instAddr}</p>
+                    </div>
+                    <div className="w-11 h-11 flex items-center justify-center shrink-0">
+                      {logoKesehatan ? (
+                        // eslint-disable-next-line @next/next/no-img-element
+                        <img
+                          src={logoKesehatan}
+                          alt="Pratinjau Logo Kesehatan"
+                          referrerPolicy="no-referrer"
+                          className="max-w-full max-h-full object-contain"
+                        />
+                      ) : (
+                        <span className="text-[9px] text-slate-400 text-center leading-tight">
+                          Kesehatan
+                        </span>
+                      )}
+                    </div>
+                  </div>
                 </div>
               </div>
             </div>

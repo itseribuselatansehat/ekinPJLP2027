@@ -7,6 +7,9 @@ on:
       - master
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build-and-deploy:
     runs-on: ubuntu-latest
@@ -23,8 +26,9 @@ jobs:
       - name: Install dependencies
         run: npm install --legacy-peer-deps
 
-      - name: Temporarily exclude API routes for static export
+      - name: Temporarily exclude API routes & stale cache for static export
         run: |
+          rm -rf .next out
           if [ -d "app/api" ]; then
             mv app/api /tmp/next-api-backup
           fi
@@ -42,6 +46,7 @@ jobs:
             mv /tmp/next-api-backup app/api
           fi
           if [ -d "out" ]; then
+            touch out/.nojekyll
             printf '%s\n' \
               'DirectoryIndex index.html' \
               'RewriteEngine On' \
@@ -50,6 +55,17 @@ jobs:
               'RewriteRule ^ index.html [L]' \
               > out/.htaccess
           fi
+
+      - name: Publish built site to hostinger-static branch
+        if: success()
+        run: |
+          cd out
+          git init -b hostinger-static
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "Deploy static build for Hostinger (${GITHUB_SHA::7})"
+          git push --force "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" hostinger-static
 
       - name: Upload built site artifact (out/)
         uses: actions/upload-artifact@v4

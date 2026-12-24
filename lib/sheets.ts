@@ -333,6 +333,18 @@ export function buildSpreadsheetSyncPayload(store: DatasetStore) {
   };
 }
 
+function isValidAppsScriptUrl(raw: string): boolean {
+  try {
+    const u = new URL(raw);
+    return (
+      u.protocol === 'https:' &&
+      (u.hostname === 'script.google.com' || u.hostname === 'script.googleusercontent.com')
+    );
+  } catch {
+    return false;
+  }
+}
+
 export async function callSpreadsheetBridge(params: {
   webAppUrl: string;
   apiKey?: string;
@@ -345,6 +357,35 @@ export async function callSpreadsheetBridge(params: {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(params),
     });
+
+    // If running on static hosting where /api/sheets-sync doesn't exist, call Apps Script directly
+    if (res.status === 404 || res.status === 405) {
+      if (!isValidAppsScriptUrl(params.webAppUrl)) {
+        return {
+          ok: false,
+          error:
+            'URL Web App Google Apps Script tidak valid. Harus diawali https://script.google.com/macros/s/...',
+        };
+      }
+      if (params.action === 'ping' || params.action === 'pullAll') {
+        const target = new URL(params.webAppUrl);
+        target.searchParams.set('action', params.action);
+        if (params.apiKey) target.searchParams.set('token', params.apiKey);
+        const directRes = await fetch(target.toString(), { method: 'GET', cache: 'no-store' });
+        return await directRes.json();
+      }
+      const directRes = await fetch(params.webAppUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify({
+          action: 'syncAll',
+          token: params.apiKey || '',
+          data: params.data || {},
+        }),
+      });
+      return await directRes.json();
+    }
+
     const json = await res.json();
     return json;
   } catch (err) {

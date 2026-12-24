@@ -1,0 +1,82 @@
+name: Build & Deploy Static Export to Hostinger
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install dependencies
+        run: npm install --legacy-peer-deps
+
+      - name: Temporarily exclude API routes for static export
+        run: |
+          if [ -d "app/api" ]; then
+            mv app/api /tmp/next-api-backup
+          fi
+
+      - name: Build static export (out/)
+        env:
+          STATIC_EXPORT: 'true'
+          NODE_ENV: production
+        run: npx next build
+
+      - name: Restore API routes & add SPA/static .htaccess
+        if: always()
+        run: |
+          if [ -d "/tmp/next-api-backup" ]; then
+            mv /tmp/next-api-backup app/api
+          fi
+          if [ -d "out" ]; then
+            printf '%s\n' \
+              'DirectoryIndex index.html' \
+              'RewriteEngine On' \
+              'RewriteCond %{REQUEST_FILENAME} !-f' \
+              'RewriteCond %{REQUEST_FILENAME} !-d' \
+              'RewriteRule ^ index.html [L]' \
+              > out/.htaccess
+          fi
+
+      - name: Upload built site artifact (out/)
+        uses: actions/upload-artifact@v4
+        with:
+          name: hostinger-static-out
+          path: out/
+          retention-days: 14
+
+      - name: Check Hostinger FTP secrets
+        id: ftp_check
+        env:
+          FTP_SERVER: ${{ secrets.FTP_SERVER }}
+          FTP_USERNAME: ${{ secrets.FTP_USERNAME }}
+          FTP_PASSWORD: ${{ secrets.FTP_PASSWORD }}
+        run: |
+          if [ -n "$FTP_SERVER" ] && [ -n "$FTP_USERNAME" ] && [ -n "$FTP_PASSWORD" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Deploy out/ to Hostinger via FTP
+        if: steps.ftp_check.outputs.configured == 'true'
+        uses: SamKirkland/FTP-Deploy-Action@v4.3.5
+        with:
+          server: ${{ secrets.FTP_SERVER }}
+          username: ${{ secrets.FTP_USERNAME }}
+          password: ${{ secrets.FTP_PASSWORD }}
+          local-dir: ./out/
+          server-dir: ${{ secrets.FTP_DIR || '/public_html/' }}

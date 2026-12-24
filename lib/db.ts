@@ -307,14 +307,39 @@ export async function authenticateUser(
   return { ok: true, session, store: updatedStore };
 }
 
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
 /**
- * Compress an uploaded image File into a compact JPEG dataURL suitable for IndexedDB storage.
+ * Automatically compress an uploaded image File into a small JPEG dataURL
+ * to save mobile bandwidth and local storage.
  */
-export function compressImageFile(file: File, maxWidth = 1024, quality = 0.78): Promise<{
+export function compressImageFile(
+  file: File,
+  options?: {
+    maxWidth?: number;
+    maxHeight?: number;
+    initialQuality?: number;
+    maxBytes?: number;
+  }
+): Promise<{
   dataUrl: string;
   sizeBytes: number;
+  originalSizeBytes: number;
+  width: number;
+  height: number;
+  compressionRatio: number;
   mimeType: string;
 }> {
+  const maxWidth = options?.maxWidth ?? 720;
+  const maxHeight = options?.maxHeight ?? 720;
+  const initialQuality = options?.initialQuality ?? 0.58;
+  const maxBytes = options?.maxBytes ?? 85 * 1024; // Target <= ~85 KB
+
   return new Promise((resolve, reject) => {
     if (!file.type.startsWith('image/')) {
       reject(new Error('File harus berupa gambar (JPG, PNG, atau WebP).'));
@@ -326,25 +351,73 @@ export function compressImageFile(file: File, maxWidth = 1024, quality = 0.78): 
       const img = new window.Image();
       img.onerror = () => reject(new Error('Format gambar tidak dapat diproses.'));
       img.onload = () => {
-        const scale = img.width > maxWidth ? maxWidth / img.width : 1;
-        const w = Math.round(img.width * scale);
-        const h = Math.round(img.height * scale);
+        const calcDims = (capW: number, capH: number) => {
+          const ratio = Math.min(1, capW / img.width, capH / img.height);
+          return {
+            w: Math.max(1, Math.round(img.width * ratio)),
+            h: Math.max(1, Math.round(img.height * ratio)),
+          };
+        };
+
+        let { w, h } = calcDims(maxWidth, maxHeight);
         const canvas = document.createElement('canvas');
-        canvas.width = w;
-        canvas.height = h;
         const ctx = canvas.getContext('2d');
         if (!ctx) {
           resolve({
             dataUrl: reader.result as string,
             sizeBytes: file.size,
+            originalSizeBytes: file.size,
+            width: img.width,
+            height: img.height,
+            compressionRatio: 0,
             mimeType: file.type,
           });
           return;
         }
-        ctx.drawImage(img, 0, 0, w, h);
-        const dataUrl = canvas.toDataURL('image/jpeg', quality);
-        const approxBytes = Math.round((dataUrl.length * 3) / 4);
-        resolve({ dataUrl, sizeBytes: approxBytes, mimeType: 'image/jpeg' });
+
+        const encode = (width: number, height: number, quality: number) => {
+          canvas.width = width;
+          canvas.height = height;
+          ctx.fillStyle = '#FFFFFF';
+          ctx.fillRect(0, 0, width, height);
+          ctx.drawImage(img, 0, 0, width, height);
+          const url = canvas.toDataURL('image/jpeg', quality);
+          const base64Len = url.includes(',') ? url.split(',')[1].length : url.length;
+          const bytes = Math.round((base64Len * 3) / 4);
+          return { url, bytes };
+        };
+
+        let quality = initialQuality;
+        let result = encode(w, h, quality);
+
+        // Adaptive compression loop: lower quality first, then dimensions if still over budget
+        while (result.bytes > maxBytes && quality > 0.36) {
+          quality = Math.max(0.36, Number((quality - 0.08).toFixed(2)));
+          result = encode(w, h, quality);
+        }
+
+        let shrinkSteps = 0;
+        while (result.bytes > maxBytes && shrinkSteps < 3 && Math.max(w, h) > 360) {
+          w = Math.max(1, Math.round(w * 0.8));
+          h = Math.max(1, Math.round(h * 0.8));
+          result = encode(w, h, quality);
+          shrinkSteps += 1;
+        }
+
+        const saved =
+          file.size > 0
+            ? Math.max(0, Math.round(((file.size - result.bytes) / file.size) * 100))
+            : 0;
+
+        resolve({
+          dataUrl: result.url,
+          sizeBytes: result.bytes,
+          originalSizeBytes: file.size,
+          width: w,
+          height: h,
+          compressionRatio: saved,
+          mimeType: 'image/jpeg',
+        });
       };
       img.src = reader.result as string;
     };
@@ -369,7 +442,13 @@ export async function upsertActivityLog(
     description: string;
     workResult: string;
     submitForValidation: boolean;
-    newPhotos?: Array<{ fileName: string; mimeType: string; dataUrl: string; sizeBytes: number }>;
+    newPhotos?: Array<{
+      fileName: string;
+      mimeType: string;
+      dataUrl: string;
+      sizeBytes: number;
+      originalSizeBytes?: number;
+    }>;
     keepPhotoIds?: string[];
     correctionReason?: string;
   }
@@ -465,6 +544,7 @@ export async function upsertActivityLog(
     mimeType: p.mimeType,
     dataUrl: p.dataUrl,
     sizeBytes: p.sizeBytes,
+    originalSizeBytes: p.originalSizeBytes,
     uploadedAt: nowISO,
     isDemo: store.mode === 'demo',
   }));
@@ -841,6 +921,106 @@ export async function toggleAccountStatus(
   };
   await saveDataset(updatedStore);
   return { ok: true, store: updatedStore };
+}
+
+export async function updateEmployeeProfile(
+  store: DatasetStore,
+  session: AuthSession,
+  payload: {
+    employeeId: string;
+    fullName: string;
+    position: string;
+    locationId: string;
+    placeOfBirth?: string;
+    dateOfBirth?: string;
+    bankAccountNumber?: string;
+    employmentStatus?: string;
+    address?: string;
+    phone?: string;
+    npwp?: string;
+    nik?: string;
+    photoDataUrl?: string;
+  }
+): Promise<
+  { ok: true; store: DatasetStore; employee: Employee; nextSession?: AuthSession } | { ok: false; error: string }
+> {
+  const isSelf = session.employeeId === payload.employeeId;
+  if (!isSelf && session.role !== 'admin') {
+    return { ok: false, error: 'Anda hanya dapat memperbarui profil milik Anda sendiri.' };
+  }
+  const existing = store.employees.find((e) => e.id === payload.employeeId);
+  if (!existing) {
+    return { ok: false, error: 'Data pegawai tidak ditemukan.' };
+  }
+  const cleanName = payload.fullName.trim();
+  const cleanPosition = payload.position.trim();
+  if (cleanName.length < 2) {
+    return { ok: false, error: 'Nama lengkap wajib diisi.' };
+  }
+  if (cleanPosition.length < 2) {
+    return { ok: false, error: 'Jabatan wajib diisi.' };
+  }
+
+  const locationId =
+    session.role === 'admin' && payload.locationId ? payload.locationId : existing.locationId;
+  const location = store.locations.find((l) => l.id === locationId);
+  const nowISO = getJakartaNowISO();
+
+  const updatedEmployee: Employee = {
+    ...existing,
+    fullName: cleanName,
+    position: cleanPosition,
+    locationId,
+    placeOfBirth: payload.placeOfBirth?.trim() || '',
+    dateOfBirth: payload.dateOfBirth?.trim() || '',
+    bankAccountNumber: payload.bankAccountNumber?.trim() || '',
+    employmentStatus: payload.employmentStatus?.trim() || '',
+    address: payload.address?.trim() || '',
+    phone: payload.phone?.trim() || '',
+    npwp: payload.npwp?.trim() || '',
+    nik: payload.nik?.trim() || '',
+    photoDataUrl: payload.photoDataUrl,
+    updatedAt: nowISO,
+  };
+
+  let updatedStore: DatasetStore = {
+    ...store,
+    employees: store.employees.map((e) => (e.id === existing.id ? updatedEmployee : e)),
+    users: store.users.map((u) =>
+      u.employeeId === existing.id || u.id === existing.userId
+        ? { ...u, fullName: cleanName, updatedAt: nowISO }
+        : u
+    ),
+    activity_logs: store.activity_logs.map((l) =>
+      l.employeeId === existing.id
+        ? {
+            ...l,
+            employeeName: cleanName,
+            locationId,
+            locationName: location?.name || l.locationName,
+          }
+        : l
+    ),
+    audit_logs: appendAudit(
+      store,
+      { id: session.userId, name: session.fullName, role: session.role },
+      'UPDATE',
+      'employees',
+      existing.id,
+      `Memperbarui profil pegawai: ${cleanName} (${cleanPosition})`
+    ),
+  };
+
+  updatedStore = recomputeCurrentMonthScores(updatedStore);
+  await saveDataset(updatedStore);
+
+  let nextSession: AuthSession | undefined;
+  if (isSelf && cleanName !== session.fullName) {
+    nextSession = { ...session, fullName: cleanName };
+    saveSession(nextSession);
+  }
+
+  return { ok: true, store: updatedStore, employee: updatedEmployee, nextSession };
 }
 
 export async function upsertLocation(

@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useMemo } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Plus,
   CalendarDays,
@@ -20,9 +20,10 @@ import {
   getJakartaCurrentMonth,
   getJakartaTodayDate,
 } from '@/lib/time';
-import { exportActivitiesToExcel, generateOfficialPDF } from '@/lib/exports';
+import { exportActivitiesToExcel, generateOfficialPDF, PdfPreviewResult } from '@/lib/exports';
 import { recordReportExport } from '@/lib/db';
 import { ActivityStatusLabel, PredicateText, WorkerCategoryLabel } from './StatusText';
+import PdfPreviewModal from './PdfPreviewModal';
 
 interface PetugasDashboardProps {
   onOpenNewActivity: (date?: string) => void;
@@ -77,6 +78,13 @@ export default function PetugasDashboard({
   const { store, session, updateStore, notify } = useApp();
   const today = getJakartaTodayDate();
   const currentMonth = getJakartaCurrentMonth();
+  const [pdfPreview, setPdfPreview] = useState<PdfPreviewResult | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (pdfPreview) pdfPreview.revoke();
+    };
+  }, [pdfPreview]);
 
   const employee = useMemo(() => {
     if (!store || !session) return null;
@@ -124,19 +132,24 @@ export default function PetugasDashboard({
   const totalMonthDuration = monthLogs.reduce((acc, l) => acc + l.durationMinutes, 0);
 
   const handleDownloadPersonalPDF = async () => {
-    generateOfficialPDF({
-      action: 'download',
+    const preview = await generateOfficialPDF({
+      action: 'preview',
       fileName: `Laporan_Pribadi_${employee.employeeCode}_${currentMonth}`,
       reportTitle: 'Laporan Jurnal Aktivitas Harian PJLP',
       periodLabel: formatIndonesianMonth(currentMonth),
       settings: store.app_settings,
       logs: monthLogs,
+      photos: store.activity_photos,
       scores: myScore ? [myScore] : [],
       subjectEmployee: employee,
       picName: pic?.fullName,
       locationName: location?.name,
       isSpjOfficial: true,
     });
+    if (preview) {
+      if (pdfPreview) pdfPreview.revoke();
+      setPdfPreview(preview);
+    }
     const nextStore = await recordReportExport(store, session, {
       periodMonth: currentMonth,
       reportType: 'personal_pdf',
@@ -149,7 +162,6 @@ export default function PetugasDashboard({
       averageScore: myScore?.finalScore || 0,
     });
     updateStore(nextStore);
-    notify('success', 'Laporan pribadi PDF berhasil diunduh.');
   };
 
   const handleDownloadPersonalExcel = async () => {
@@ -510,6 +522,16 @@ export default function PetugasDashboard({
           </div>
         )}
       </section>
+
+      <PdfPreviewModal
+        preview={pdfPreview}
+        title={`Pratinjau Laporan Pribadi — ${employee.fullName}`}
+        onClose={() => {
+          if (pdfPreview) pdfPreview.revoke();
+          setPdfPreview(null);
+        }}
+        onDownloaded={() => notify('success', 'Laporan pribadi PDF berhasil diunduh.')}
+      />
     </div>
   );
 }

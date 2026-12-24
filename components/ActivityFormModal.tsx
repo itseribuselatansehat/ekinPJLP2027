@@ -14,7 +14,7 @@ import {
   Image as ImageIcon,
 } from 'lucide-react';
 import { useApp } from './AppContext';
-import { compressImageFile, upsertActivityLog } from '@/lib/db';
+import { compressImageFile, formatBytes, upsertActivityLog } from '@/lib/db';
 import {
   findTimeConflict,
   formatDuration,
@@ -37,6 +37,8 @@ interface PendingPhoto {
   mimeType: string;
   dataUrl: string;
   sizeBytes: number;
+  originalSizeBytes: number;
+  compressionRatio: number;
 }
 
 export default function ActivityFormModal(props: ActivityFormModalProps) {
@@ -165,13 +167,20 @@ function ActivityFormDialogInner({
     try {
       const processed: PendingPhoto[] = [];
       for (const file of Array.from(files).slice(0, 4)) {
-        const res = await compressImageFile(file);
+        const res = await compressImageFile(file, {
+          maxWidth: 720,
+          maxHeight: 720,
+          initialQuality: 0.58,
+          maxBytes: 85 * 1024,
+        });
         processed.push({
           tempId: `tmp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
           fileName: file.name,
           mimeType: res.mimeType,
           dataUrl: res.dataUrl,
           sizeBytes: res.sizeBytes,
+          originalSizeBytes: res.originalSizeBytes,
+          compressionRatio: res.compressionRatio,
         });
       }
       setNewPhotos((prev) => [...prev, ...processed]);
@@ -222,6 +231,7 @@ function ActivityFormDialogInner({
         mimeType: p.mimeType,
         dataUrl: p.dataUrl,
         sizeBytes: p.sizeBytes,
+        originalSizeBytes: p.originalSizeBytes,
       })),
       correctionReason: isLockedCorrection ? correctionReason : undefined,
     });
@@ -463,8 +473,8 @@ function ActivityFormDialogInner({
               <label className="block text-xs font-semibold text-slate-700">
                 Foto Dokumentasi Bukti Kegiatan
               </label>
-              <span className="text-[11px] text-slate-500">
-                Format JPG/PNG · Otomatis dikompresi agar cepat &amp; aman
+              <span className="text-[11px] text-[#0F766E] font-medium">
+                Otomatis dikompresi kecil (maks. ~85 KB) untuk hemat data
               </span>
             </div>
 
@@ -500,14 +510,22 @@ function ActivityFormDialogInner({
                       className="w-full h-24 object-cover"
                     />
                     <div className="p-1.5 bg-white flex items-center justify-between gap-1">
-                      <span className="text-[11px] text-slate-600 truncate flex items-center gap-1">
-                        <ImageIcon className="w-3 h-3 shrink-0" />
-                        {p.fileName}
-                      </span>
+                      <div className="min-w-0">
+                        <span className="text-[11px] text-slate-600 truncate flex items-center gap-1">
+                          <ImageIcon className="w-3 h-3 shrink-0" />
+                          <span className="truncate">{p.fileName}</span>
+                        </span>
+                        <span className="text-[10px] font-mono text-slate-400 block">
+                          {formatBytes(p.sizeBytes)}
+                          {p.originalSizeBytes && p.originalSizeBytes > p.sizeBytes
+                            ? ` (hemat ${Math.round(((p.originalSizeBytes - p.sizeBytes) / p.originalSizeBytes) * 100)}%)`
+                            : ''}
+                        </span>
+                      </div>
                       <button
                         type="button"
                         onClick={() => setKeepPhotoIds((prev) => prev.filter((id) => id !== p.id))}
-                        className="p-1 text-red-600 hover:bg-red-50 rounded cursor-pointer"
+                        className="p-1 text-red-600 hover:bg-red-50 rounded cursor-pointer shrink-0"
                         aria-label="Hapus foto"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
@@ -529,13 +547,21 @@ function ActivityFormDialogInner({
                       className="w-full h-24 object-cover"
                     />
                     <div className="p-1.5 bg-white flex items-center justify-between gap-1">
-                      <span className="text-[11px] text-slate-600 truncate">{p.fileName}</span>
+                      <div className="min-w-0">
+                        <span className="text-[11px] text-slate-700 truncate block">
+                          {p.fileName}
+                        </span>
+                        <span className="text-[10px] font-mono text-[#0F766E] block">
+                          {formatBytes(p.originalSizeBytes)} → {formatBytes(p.sizeBytes)}
+                          {p.compressionRatio > 0 ? ` (-${p.compressionRatio}%)` : ''}
+                        </span>
+                      </div>
                       <button
                         type="button"
                         onClick={() =>
                           setNewPhotos((prev) => prev.filter((item) => item.tempId !== p.tempId))
                         }
-                        className="p-1 text-red-600 hover:bg-red-50 rounded cursor-pointer"
+                        className="p-1 text-red-600 hover:bg-red-50 rounded cursor-pointer shrink-0"
                         aria-label="Hapus foto baru"
                       >
                         <Trash2 className="w-3.5 h-3.5" />

@@ -3,6 +3,7 @@ import autoTable from 'jspdf-autotable';
 import * as XLSX from 'xlsx';
 import {
   ActivityLog,
+  ActivityPhoto,
   AppSettings,
   Employee,
   EmployeeEvaluation,
@@ -24,6 +25,54 @@ export const STATUS_LABELS_ID: Record<ActivityLog['status'], string> = {
   rejected: 'Ditolak',
   needs_revision: 'Perlu Perbaikan',
 };
+
+export interface PdfPreviewResult {
+  blobUrl: string;
+  fileName: string;
+  download: () => void;
+  revoke: () => void;
+}
+
+/**
+ * Resolve any photo source (base64 data URL or /images/... path) into a compact JPEG dataURL
+ * so jsPDF can embed every activity photo reliably without crashing on unsupported formats.
+ */
+async function resolvePhotoToJpegDataUrl(
+  src: string,
+  maxWidth = 360,
+  quality = 0.65
+): Promise<{ dataUrl: string; width: number; height: number } | null> {
+  if (!src || typeof window === 'undefined') return null;
+
+  return new Promise((resolve) => {
+    const img = new window.Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      try {
+        const scale = img.width > maxWidth ? maxWidth / img.width : 1;
+        const w = Math.max(1, Math.round(img.width * scale));
+        const h = Math.max(1, Math.round(img.height * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(null);
+          return;
+        }
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillRect(0, 0, w, h);
+        ctx.drawImage(img, 0, 0, w, h);
+        const dataUrl = canvas.toDataURL('image/jpeg', quality);
+        resolve({ dataUrl, width: w, height: h });
+      } catch {
+        resolve(null);
+      }
+    };
+    img.onerror = () => resolve(null);
+    img.src = src;
+  });
+}
 
 export function exportActivitiesToExcel(params: {
   fileName: string;
@@ -53,6 +102,7 @@ export function exportActivitiesToExcel(params: {
     'Durasi (Format)': formatDuration(l.durationMinutes),
     'Uraian Pekerjaan': l.description,
     'Hasil Pekerjaan': l.workResult,
+    'Jumlah Foto': l.photoIds?.length || 0,
     'Status Validasi': STATUS_LABELS_ID[l.status],
     Validator: l.validatorName || '-',
     'Nilai Kesesuaian': l.taskComplianceScore ?? '-',
@@ -121,21 +171,23 @@ export function exportActivitiesToExcel(params: {
 
 /**
  * Generates official PDF report with Puskesmas Kepulauan Seribu Selatan letterhead,
- * tabular activity log / evaluation data, and SPJ signature blocks.
+ * tabular activity log with embedded activity photos, dedicated photo documentation table,
+ * performance score recap, and SPJ signature blocks.
  */
-export function generateOfficialPDF(params: {
-  action: 'download' | 'print';
+export async function generateOfficialPDF(params: {
+  action: 'preview' | 'download' | 'print';
   fileName: string;
   reportTitle: string;
   periodLabel: string;
   settings: AppSettings;
   logs: ActivityLog[];
+  photos?: ActivityPhoto[];
   scores?: PerformanceScore[];
   subjectEmployee?: Employee;
   picName?: string;
   locationName?: string;
   isSpjOfficial?: boolean;
-}) {
+}): Promise<PdfPreviewResult | undefined> {
   const {
     action,
     fileName,
@@ -143,12 +195,39 @@ export function generateOfficialPDF(params: {
     periodLabel,
     settings,
     logs,
+    photos = [],
     scores,
     subjectEmployee,
     picName,
     locationName,
     isSpjOfficial,
   } = params;
+
+  // Map photos by activityLogId and by photoId for reliable lookup
+  const photoById = new Map(photos.map((p) => [p.id, p]));
+  const logFirstPhotos = new Map<string, Array<{ dataUrl: string; width: number; height: number }>>();
+
+  // Pre-resolve compact JPEG data URLs for every activity that has photo(s)
+  await Promise.all(
+    logs.map(async (log) => {
+      const matched = (log.photoIds || [])
+        .map((id) => photoById.get(id))
+        .filter((p): p is ActivityPhoto => Boolean(p));
+      // Fallback match by activityLogId if photoIds weren't synced
+      const fallback =
+        matched.length > 0 ? matched : photos.filter((p) => p.activityLogId === log.id);
+      if (fallback.length === 0) return;
+
+      const resolved: Array<{ dataUrl: string; width: number; height: number }> = [];
+      for (const p of fallback.slice(0, 2)) {
+        const img = await resolvePhotoToJpegDataUrl(p.dataUrl, 360, 0.62);
+        if (img) resolved.push(img);
+      }
+      if (resolved.length > 0) {
+        logFirstPhotos.set(log.id, resolved);
+      }
+    })
+  );
 
   const doc = new jsPDF({
     orientation: isSpjOfficial ? 'portrait' : 'landscape',
@@ -157,6 +236,7 @@ export function generateOfficialPDF(params: {
   });
 
   const pageWidth = doc.internal.pageSize.getWidth();
+  const pageHeight = doc.internal.pageSize.getHeight();
   let y = 14;
 
   // Kop Instansi Resmi
@@ -212,6 +292,7 @@ export function generateOfficialPDF(params: {
   // Metadata identity block for SPJ / Individual Report
   if (subjectEmployee) {
     doc.setFontSize(8.5);
+    doc.setTextColor(15, 23, 42);
     const metaLeft = [
       `Nama Petugas     : ${subjectEmployee.fullName}`,
       `ID Pegawai       : ${subjectEmployee.employeeCode} (${subjectEmployee.internalIdNumber})`,
@@ -227,19 +308,21 @@ export function generateOfficialPDF(params: {
     y += 16;
   }
 
-  // Activity Table
+  // Activity Table (with inline Foto column!)
   const totalMinutes = logs.reduce((acc, l) => acc + l.durationMinutes, 0);
   const approvedCount = logs.filter((l) => l.status === 'approved').length;
+  const photoColIndex = subjectEmployee ? 6 : 8;
 
   autoTable(doc, {
     startY: y,
     margin: { left: 14, right: 14 },
     styles: {
-      fontSize: 7.5,
-      cellPadding: 2,
+      fontSize: 7.2,
+      cellPadding: 1.8,
       textColor: [15, 23, 42],
       lineColor: [203, 213, 225],
       lineWidth: 0.15,
+      valign: 'middle',
     },
     headStyles: {
       fillColor: [15, 30, 61],
@@ -249,10 +332,38 @@ export function generateOfficialPDF(params: {
     alternateRowStyles: {
       fillColor: [248, 250, 252],
     },
+    columnStyles: subjectEmployee
+      ? {
+          0: { cellWidth: 8, halign: 'center' },
+          1: { cellWidth: 19 },
+          3: { cellWidth: 20, halign: 'center' },
+          4: { cellWidth: 16, halign: 'center' },
+          5: { cellWidth: 22 },
+          6: { cellWidth: 24, halign: 'center' },
+        }
+      : {
+          0: { cellWidth: 8, halign: 'center' },
+          1: { cellWidth: 20 },
+          6: { cellWidth: 21, halign: 'center' },
+          7: { cellWidth: 16, halign: 'center' },
+          8: { cellWidth: 24, halign: 'center' },
+          9: { cellWidth: 22 },
+        },
     head: [
       subjectEmployee
-        ? ['No', 'Tanggal', 'Aktivitas & Uraian', 'Waktu', 'Durasi', 'Status Validasi', 'Catatan PIC']
-        : ['No', 'Tanggal', 'Petugas', 'Kategori', 'Lokasi', 'Aktivitas', 'Waktu', 'Durasi', 'Status'],
+        ? ['No', 'Tanggal', 'Aktivitas & Uraian', 'Waktu', 'Durasi', 'Status', 'Foto']
+        : [
+            'No',
+            'Tanggal',
+            'Petugas',
+            'Kategori',
+            'Lokasi',
+            'Aktivitas',
+            'Waktu',
+            'Durasi',
+            'Foto',
+            'Status',
+          ],
     ],
     body:
       logs.length > 0
@@ -265,7 +376,7 @@ export function generateOfficialPDF(params: {
                   `${l.startTime}–${l.endTime}${l.crossesMidnight ? ' (+1h)' : ''}`,
                   formatDuration(l.durationMinutes),
                   STATUS_LABELS_ID[l.status],
-                  l.picNotes || '-',
+                  logFirstPhotos.has(l.id) ? '' : '-',
                 ]
               : [
                   String(idx + 1),
@@ -276,14 +387,57 @@ export function generateOfficialPDF(params: {
                   l.categoryName,
                   `${l.startTime}–${l.endTime}`,
                   formatDuration(l.durationMinutes),
+                  logFirstPhotos.has(l.id) ? '' : '-',
                   STATUS_LABELS_ID[l.status],
                 ]
           )
         : [
             subjectEmployee
               ? ['-', '-', 'Belum ada catatan aktivitas pada periode ini', '-', '-', '-', '-']
-              : ['-', '-', 'Belum ada catatan aktivitas pada periode ini', '-', '-', '-', '-', '-', '-'],
+              : [
+                  '-',
+                  '-',
+                  'Belum ada catatan aktivitas pada periode ini',
+                  '-',
+                  '-',
+                  '-',
+                  '-',
+                  '-',
+                  '-',
+                  '-',
+                ],
           ],
+    didParseCell: (data) => {
+      if (data.section === 'body' && data.column.index === photoColIndex) {
+        const log = logs[data.row.index];
+        if (log && logFirstPhotos.has(log.id)) {
+          data.cell.styles.minCellHeight = 16;
+        }
+      }
+    },
+    didDrawCell: (data) => {
+      if (data.section === 'body' && data.column.index === photoColIndex) {
+        const log = logs[data.row.index];
+        if (!log) return;
+        const imgList = logFirstPhotos.get(log.id);
+        if (!imgList || imgList.length === 0) return;
+
+        const first = imgList[0];
+        const pad = 1.4;
+        const boxW = data.cell.width - pad * 2;
+        const boxH = Math.max(12, data.cell.height - pad * 2);
+        const ratio = Math.min(boxW / first.width, boxH / first.height);
+        const drawW = Math.max(1, first.width * ratio);
+        const drawH = Math.max(1, first.height * ratio);
+        const drawX = data.cell.x + (data.cell.width - drawW) / 2;
+        const drawY = data.cell.y + (data.cell.height - drawH) / 2;
+        try {
+          doc.addImage(first.dataUrl, 'JPEG', drawX, drawY, drawW, drawH);
+        } catch {
+          // ignore malformed image
+        }
+      }
+    },
   });
 
   const docWithTable = doc as jsPDF & { lastAutoTable?: { finalY?: number } };
@@ -303,9 +457,92 @@ export function generateOfficialPDF(params: {
   );
   finalY += 11;
 
+  // Dedicated Table: Dokumentasi Foto di Setiap Aktivitas
+  if (logs.length > 0) {
+    if (finalY > pageHeight - 48) {
+      doc.addPage();
+      finalY = 16;
+    }
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(9);
+    doc.setTextColor(15, 30, 61);
+    doc.text('Tabel Dokumentasi Foto Bukti Setiap Aktivitas:', 14, finalY);
+
+    autoTable(doc, {
+      startY: finalY + 3,
+      margin: { left: 14, right: 14 },
+      styles: {
+        fontSize: 7.2,
+        cellPadding: 2,
+        textColor: [15, 23, 42],
+        lineColor: [203, 213, 225],
+        lineWidth: 0.15,
+        valign: 'middle',
+      },
+      headStyles: {
+        fillColor: [13, 148, 136],
+        textColor: [255, 255, 255],
+        fontStyle: 'bold',
+      },
+      columnStyles: {
+        0: { cellWidth: 9, halign: 'center' },
+        1: { cellWidth: 22 },
+        2: { cellWidth: isSpjOfficial ? 62 : 95 },
+        3: { cellWidth: 52, halign: 'center' },
+      },
+      head: [['No', 'Tanggal & Jam', 'Aktivitas & Petugas', 'Foto Dokumentasi Bukti']],
+      body: logs.map((l, idx) => [
+        String(idx + 1),
+        `${l.date}\n${l.startTime}–${l.endTime}`,
+        `${l.categoryName}\n${l.employeeName} · ${l.locationName}${
+          l.workResult ? `\nHasil: ${l.workResult}` : ''
+        }`,
+        logFirstPhotos.has(l.id) ? '' : 'Tidak ada foto',
+      ]),
+      didParseCell: (data) => {
+        if (data.section === 'body' && data.column.index === 3) {
+          const log = logs[data.row.index];
+          if (log && logFirstPhotos.has(log.id)) {
+            data.cell.styles.minCellHeight = 28;
+          }
+        }
+      },
+      didDrawCell: (data) => {
+        if (data.section === 'body' && data.column.index === 3) {
+          const log = logs[data.row.index];
+          if (!log) return;
+          const imgList = logFirstPhotos.get(log.id);
+          if (!imgList || imgList.length === 0) return;
+
+          const pad = 2;
+          const count = Math.min(2, imgList.length);
+          const slotW = (data.cell.width - pad * (count + 1)) / count;
+          const slotH = Math.max(20, data.cell.height - pad * 2);
+
+          for (let i = 0; i < count; i += 1) {
+            const img = imgList[i];
+            const ratio = Math.min(slotW / img.width, slotH / img.height);
+            const drawW = Math.max(1, img.width * ratio);
+            const drawH = Math.max(1, img.height * ratio);
+            const cellSlotX = data.cell.x + pad + i * (slotW + pad);
+            const drawX = cellSlotX + (slotW - drawW) / 2;
+            const drawY = data.cell.y + (data.cell.height - drawH) / 2;
+            try {
+              doc.addImage(img.dataUrl, 'JPEG', drawX, drawY, drawW, drawH);
+            } catch {
+              // ignore malformed image
+            }
+          }
+        }
+      },
+    });
+
+    finalY = (docWithTable.lastAutoTable?.finalY || finalY + 24) + 8;
+  }
+
   // Performance Score summary table if provided
   if (scores && scores.length > 0) {
-    if (finalY > doc.internal.pageSize.getHeight() - 60) {
+    if (finalY > pageHeight - 60) {
       doc.addPage();
       finalY = 16;
     }
@@ -318,7 +555,7 @@ export function generateOfficialPDF(params: {
       startY: finalY + 3,
       margin: { left: 14, right: 14 },
       styles: { fontSize: 7.5, cellPadding: 2 },
-      headStyles: { fillColor: [13, 148, 136], textColor: [255, 255, 255] },
+      headStyles: { fillColor: [15, 30, 61], textColor: [255, 255, 255] },
       head: [
         [
           'Nama Petugas',
@@ -351,7 +588,6 @@ export function generateOfficialPDF(params: {
   }
 
   // Signature block (Petugas, PIC, Pengesahan Pimpinan)
-  const pageHeight = doc.internal.pageSize.getHeight();
   if (finalY > pageHeight - 48) {
     doc.addPage();
     finalY = 20;
@@ -403,6 +639,17 @@ export function generateOfficialPDF(params: {
   doc.text('Puskesmas Kepulauan Seribu Selatan', col2X, sigY + 4, { align: 'center' });
   doc.text(`NIP. ${settings.headOfPuskesmasNip}`, col3X, sigY + 4, { align: 'center' });
 
+  if (action === 'preview') {
+    const blob = doc.output('blob');
+    const blobUrl = URL.createObjectURL(blob);
+    return {
+      blobUrl,
+      fileName: `${fileName}.pdf`,
+      download: () => doc.save(`${fileName}.pdf`),
+      revoke: () => URL.revokeObjectURL(blobUrl),
+    };
+  }
+
   if (action === 'print') {
     doc.autoPrint();
     const blobUrl = doc.output('bloburl');
@@ -423,9 +670,11 @@ export function generateOfficialPDF(params: {
         doc.save(`${fileName}.pdf`);
       }
     }, 500);
-  } else {
-    doc.save(`${fileName}.pdf`);
+    return undefined;
   }
+
+  doc.save(`${fileName}.pdf`);
+  return undefined;
 }
 
 export function formatPeriodLabel(type: string, value: string): string {

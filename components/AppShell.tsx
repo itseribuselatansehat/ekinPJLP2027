@@ -18,6 +18,7 @@ import {
   Info,
   Wifi,
   WifiOff,
+  UserCircle,
 } from 'lucide-react';
 import { useApp } from './AppContext';
 import { useOnlineStatus } from '@/hooks/use-pwa';
@@ -31,6 +32,7 @@ import ValidationModule from './ValidationModule';
 import PerformanceModule from './PerformanceModule';
 import ReportsModule from './ReportsModule';
 import MasterDataModule from './MasterDataModule';
+import ProfileModule from './ProfileModule';
 import ActivityFormModal from './ActivityFormModal';
 import { getJakartaTodayDate } from '@/lib/time';
 
@@ -45,7 +47,10 @@ interface NavItem {
 function getInitialTabFromUrl(): string {
   if (typeof window === 'undefined') return 'dashboard';
   const param = new URLSearchParams(window.location.search).get('tab');
-  if (param && ['dashboard', 'kalender', 'validasi', 'penilaian', 'laporan', 'master'].includes(param)) {
+  if (
+    param &&
+    ['dashboard', 'kalender', 'validasi', 'penilaian', 'laporan', 'master', 'profil'].includes(param)
+  ) {
     return param;
   }
   return 'dashboard';
@@ -106,6 +111,7 @@ export default function AppShell() {
         { id: 'penilaian', label: 'Penilaian Pegawai', shortLabel: 'Penilaian', Icon: Award },
         { id: 'laporan', label: 'Laporan & SPJ', shortLabel: 'Laporan', Icon: FileBarChart2 },
         { id: 'master', label: 'Akun, Master & Sheets', shortLabel: 'Master', Icon: Database },
+        { id: 'profil', label: 'Profil Pegawai', shortLabel: 'Profil', Icon: UserCircle },
       ];
     }
     if (session.role === 'pic' || session.role === 'kapustu') {
@@ -126,6 +132,7 @@ export default function AppShell() {
         { id: 'penilaian', label: 'Penilaian Pegawai PJLP', shortLabel: 'Nilai', Icon: Award },
         { id: 'kalender', label: 'Kalender Petugas', shortLabel: 'Kalender', Icon: CalendarDays },
         { id: 'laporan', label: 'Laporan & Rekap', shortLabel: 'Laporan', Icon: FileBarChart2 },
+        { id: 'profil', label: 'Profil Pegawai', shortLabel: 'Profil', Icon: UserCircle },
       ];
     }
     return [
@@ -133,6 +140,7 @@ export default function AppShell() {
       { id: 'kalender', label: 'Kalender & Jurnal', shortLabel: 'Kalender', Icon: CalendarDays },
       { id: 'penilaian', label: 'Nilai Kinerja Saya', shortLabel: 'Nilai', Icon: Award },
       { id: 'laporan', label: 'Laporan Pribadi', shortLabel: 'Laporan', Icon: FileBarChart2 },
+      { id: 'profil', label: 'Profil Pegawai', shortLabel: 'Profil', Icon: UserCircle },
     ];
   }, [session, pendingValidationCount]);
 
@@ -169,6 +177,7 @@ export default function AppShell() {
 
   const effectiveTab = navItems.some((n) => n.id === activeTab) ? activeTab : 'dashboard';
   const currentNavLabel = navItems.find((n) => n.id === effectiveTab)?.label || 'Dashboard';
+  const currentEmployee = store.employees.find((e) => e.id === session.employeeId);
   // Bottom tab bar shows up to 5 ergonomic destinations on mobile
   const mobileBottomTabs = navItems.slice(0, 5);
 
@@ -257,9 +266,23 @@ export default function AppShell() {
           <PWAInstallButton variant="sidebar" />
 
           <div className="p-3 rounded-xl bg-white/[0.06] border border-white/10 space-y-3">
-            <div className="flex items-center gap-2.5">
-              <div className="w-9 h-9 rounded-lg bg-[#0D9488]/25 border border-[#5EEAD4]/30 text-[#5EEAD4] flex items-center justify-center text-xs font-bold shrink-0">
-                {getInitials(session.fullName)}
+            <button
+              type="button"
+              onClick={() => handleSelectNav('profil')}
+              className="w-full flex items-center gap-2.5 text-left rounded-lg hover:bg-white/5 p-1 -m-1 transition-colors cursor-pointer"
+              title="Buka Profil Pegawai"
+            >
+              <div className="w-9 h-9 rounded-lg overflow-hidden bg-[#0D9488]/25 border border-[#5EEAD4]/30 text-[#5EEAD4] flex items-center justify-center text-xs font-bold shrink-0">
+                {currentEmployee?.photoDataUrl ? (
+                  // eslint-disable-next-line @next/next/no-img-element
+                  <img
+                    src={currentEmployee.photoDataUrl}
+                    alt={session.fullName}
+                    className="w-full h-full object-cover"
+                  />
+                ) : (
+                  getInitials(session.fullName)
+                )}
               </div>
               <div className="min-w-0">
                 <p className="text-xs font-semibold text-white truncate">{session.fullName}</p>
@@ -267,7 +290,7 @@ export default function AppShell() {
                   {roleDisplayName} · {activeMode === 'demo' ? 'Demo' : 'Operasional'}
                 </p>
               </div>
-            </div>
+            </button>
             <button
               type="button"
               onClick={logout}
@@ -410,6 +433,25 @@ export default function AppShell() {
                 <span>Tambah Aktivitas</span>
               </button>
             )}
+
+            <button
+              type="button"
+              onClick={() => handleSelectNav('profil')}
+              title="Profil Pegawai"
+              aria-label="Buka Profil Pegawai"
+              className="w-9 h-9 rounded-xl overflow-hidden bg-[#0F1E3D] text-[#5EEAD4] border border-slate-200 flex items-center justify-center text-xs font-bold shrink-0 hover:ring-2 hover:ring-[#0D9488]/40 transition-all cursor-pointer"
+            >
+              {currentEmployee?.photoDataUrl ? (
+                // eslint-disable-next-line @next/next/no-img-element
+                <img
+                  src={currentEmployee.photoDataUrl}
+                  alt={session.fullName}
+                  className="w-full h-full object-cover"
+                />
+              ) : (
+                getInitials(session.fullName)
+              )}
+            </button>
           </div>
         </header>
 
@@ -450,6 +492,7 @@ export default function AppShell() {
               {effectiveTab === 'penilaian' && <PerformanceModule />}
               {effectiveTab === 'laporan' && <ReportsModule />}
               {effectiveTab === 'master' && session.role === 'admin' && <MasterDataModule />}
+              {effectiveTab === 'profil' && <ProfileModule />}
             </motion.div>
           </AnimatePresence>
         </main>

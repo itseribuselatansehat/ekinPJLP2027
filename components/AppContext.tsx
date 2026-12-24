@@ -32,6 +32,7 @@ interface AppContextValue {
   logout: () => void;
   setActiveMode: (mode: DatasetMode) => void;
   updateStore: (next: DatasetStore) => void;
+  updateSession: (next: AuthSession) => void;
   resetDemoMode: () => Promise<void>;
 }
 
@@ -118,6 +119,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setStore(next);
   }, []);
 
+  const updateSession = useCallback((next: AuthSession) => {
+    saveSession(next);
+    setSession(next);
+  }, []);
+
   const resetDemoMode = useCallback(async () => {
     if (activeMode !== 'demo') return;
     const fresh = await resetDataset('demo');
@@ -139,6 +145,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         logout,
         setActiveMode,
         updateStore,
+        updateSession,
         resetDemoMode,
       }}
     >

@@ -54,6 +54,14 @@ export interface Employee {
   kapustuId?: string; // Reference to Kapustu Pembantu employee ID
   userId?: string;
   phone?: string;
+  photoDataUrl?: string; // Compressed profile photo base64
+  dateOfBirth?: string; // YYYY-MM-DD
+  placeOfBirth?: string;
+  bankAccountNumber?: string; // Nomor Rekening
+  employmentStatus?: string; // Status
+  address?: string; // Alamat
+  npwp?: string; // NPWP
+  nik?: string; // NIK
   isActive: boolean;
   createdAt: string;
   updatedAt: string;
@@ -129,6 +137,7 @@ export interface ActivityPhoto {
   mimeType: string;
   dataUrl: string; // Base64 compressed JPEG or static /images/... asset for demo
   sizeBytes: number;
+  originalSizeBytes?: number;
   uploadedAt: string;
   isDemo: boolean;
 }

@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   FileText,
   FileDown,
@@ -9,6 +9,8 @@ import {
   Filter,
   CheckCircle2,
   Clock,
+  Image as ImageIcon,
+  X,
 } from 'lucide-react';
 import { useApp } from './AppContext';
 import { computeEmployeePerformance, getMonthDateRange } from '@/lib/scoring';
@@ -20,8 +22,14 @@ import {
   getJakartaTodayDate,
   getWeekRange,
 } from '@/lib/time';
-import { exportActivitiesToExcel, generateOfficialPDF, STATUS_LABELS_ID } from '@/lib/exports';
+import {
+  exportActivitiesToExcel,
+  generateOfficialPDF,
+  PdfPreviewResult,
+  STATUS_LABELS_ID,
+} from '@/lib/exports';
 import { canSupervisorAccessEmployee, recordReportExport } from '@/lib/db';
+import PdfPreviewModal from './PdfPreviewModal';
 import {
   ActivityStatusLabel,
   EvaluationStatusLabel,
@@ -64,6 +72,17 @@ export default function ReportsModule() {
   const [selectedLocationId, setSelectedLocationId] = useState<string>('all');
   const [selectedEmployeeId, setSelectedEmployeeId] = useState<string>('');
   const [onlyApproved, setOnlyApproved] = useState<boolean>(false);
+  const [pdfPreview, setPdfPreview] = useState<PdfPreviewResult | null>(null);
+  const [generatingPdf, setGeneratingPdf] = useState<boolean>(false);
+  const [lightboxPhoto, setLightboxPhoto] = useState<{ src: string; caption: string } | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (pdfPreview) {
+        pdfPreview.revoke();
+      }
+    };
+  }, [pdfPreview]);
 
   const scopedEmployees = useMemo(() => {
     if (!store || !session) return [];
@@ -235,39 +254,62 @@ export default function ReportsModule() {
     updateStore(nextStore);
   };
 
+  const getPhotosForLog = (logId: string, photoIds: string[]) => {
+    const byId = new Map(store.activity_photos.map((p) => [p.id, p]));
+    const matched = (photoIds || []).map((id) => byId.get(id)).filter((p): p is NonNullable<typeof p> => Boolean(p));
+    if (matched.length > 0) return matched;
+    return store.activity_photos.filter((p) => p.activityLogId === logId);
+  };
+
   const handleDownloadPDF = async () => {
-    generateOfficialPDF({
-      action: 'download',
-      fileName: fileSlug,
-      reportTitle: reportFullTitle,
-      periodLabel: periodInfo.label,
-      settings: store.app_settings,
-      logs: filteredLogs,
-      scores,
-      subjectEmployee: spjEmployee,
-      picName: spjPic?.fullName,
-      locationName: spjLocation?.name,
-      isSpjOfficial: reportType === 'spj',
-    });
-    await logAuditExport('pdf');
-    notify('success', 'Dokumen laporan PDF berhasil diunduh.');
+    setGeneratingPdf(true);
+    try {
+      await generateOfficialPDF({
+        action: 'download',
+        fileName: fileSlug,
+        reportTitle: reportFullTitle,
+        periodLabel: periodInfo.label,
+        settings: store.app_settings,
+        logs: filteredLogs,
+        photos: store.activity_photos,
+        scores,
+        subjectEmployee: spjEmployee,
+        picName: spjPic?.fullName,
+        locationName: spjLocation?.name,
+        isSpjOfficial: reportType === 'spj',
+      });
+      await logAuditExport('pdf');
+      notify('success', 'Dokumen laporan PDF (beserta tabel foto aktivitas) berhasil diunduh.');
+    } finally {
+      setGeneratingPdf(false);
+    }
   };
 
   const handlePrintPDF = async () => {
-    generateOfficialPDF({
-      action: 'print',
-      fileName: fileSlug,
-      reportTitle: reportFullTitle,
-      periodLabel: periodInfo.label,
-      settings: store.app_settings,
-      logs: filteredLogs,
-      scores,
-      subjectEmployee: spjEmployee,
-      picName: spjPic?.fullName,
-      locationName: spjLocation?.name,
-      isSpjOfficial: reportType === 'spj',
-    });
-    await logAuditExport('print_pdf');
+    setGeneratingPdf(true);
+    try {
+      const preview = await generateOfficialPDF({
+        action: 'preview',
+        fileName: fileSlug,
+        reportTitle: reportFullTitle,
+        periodLabel: periodInfo.label,
+        settings: store.app_settings,
+        logs: filteredLogs,
+        photos: store.activity_photos,
+        scores,
+        subjectEmployee: spjEmployee,
+        picName: spjPic?.fullName,
+        locationName: spjLocation?.name,
+        isSpjOfficial: reportType === 'spj',
+      });
+      if (preview) {
+        if (pdfPreview) pdfPreview.revoke();
+        setPdfPreview(preview);
+      }
+      await logAuditExport('print_pdf');
+    } finally {
+      setGeneratingPdf(false);
+    }
   };
 
   const handleDownloadExcel = async () => {
@@ -324,16 +366,18 @@ export default function ReportsModule() {
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
+            disabled={generatingPdf}
             onClick={handlePrintPDF}
-            className="h-10 px-3.5 bg-white border border-slate-300 hover:bg-slate-50 text-[#0F1E3D] text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+            className="h-10 px-3.5 bg-white border border-slate-300 hover:bg-slate-50 disabled:opacity-60 text-[#0F1E3D] text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
           >
             <FileText className="w-3.5 h-3.5 text-[#0F1E3D]" />
-            <span>Cetak PDF</span>
+            <span>{generatingPdf ? 'Menyiapkan PDF...' : 'Cetak PDF'}</span>
           </button>
           <button
             type="button"
+            disabled={generatingPdf}
             onClick={handleDownloadPDF}
-            className="h-10 px-3.5 bg-[#0F1E3D] hover:bg-[#172B54] text-white text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+            className="h-10 px-3.5 bg-[#0F1E3D] hover:bg-[#172B54] disabled:opacity-60 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
           >
             <FileDown className="w-3.5 h-3.5" />
             <span>Download PDF</span>
@@ -653,61 +697,181 @@ export default function ReportsModule() {
                   <th className="py-2.5 px-3">Uraian Aktivitas &amp; Hasil</th>
                   <th className="py-2.5 px-3 text-right">Jam Mulai–Selesai</th>
                   <th className="py-2.5 px-3 text-right">Durasi</th>
+                  <th className="py-2.5 px-3 text-center">Foto Bukti</th>
                   <th className="py-2.5 px-3">Status Validasi</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200">
                 {filteredLogs.length === 0 ? (
                   <tr>
-                    <td colSpan={spjEmployee ? 6 : 7} className="py-8 text-center text-slate-500">
+                    <td colSpan={spjEmployee ? 7 : 8} className="py-8 text-center text-slate-500">
                       Tidak ada catatan aktivitas tersimpan pada periode dan filter ini.
                     </td>
                   </tr>
                 ) : (
-                  filteredLogs.map((log, idx) => (
-                    <tr key={log.id} className="align-top">
-                      <td className="py-2.5 px-3 font-mono text-slate-600">{idx + 1}</td>
-                      <td className="py-2.5 px-3 font-mono whitespace-nowrap text-slate-800">
-                        {log.date}
-                      </td>
-                      {!spjEmployee && (
-                        <td className="py-2.5 px-3">
-                          <p className="font-semibold text-slate-900">{log.employeeName}</p>
-                          <p className="text-[11px] text-slate-500">
-                            {log.workerCategory === 'keamanan' ? 'Keamanan' : 'Kebersihan'} ·{' '}
-                            {log.locationName}
-                          </p>
+                  filteredLogs.map((log, idx) => {
+                    const logPhotos = getPhotosForLog(log.id, log.photoIds);
+                    return (
+                      <tr key={log.id} className="align-top">
+                        <td className="py-2.5 px-3 font-mono text-slate-600">{idx + 1}</td>
+                        <td className="py-2.5 px-3 font-mono whitespace-nowrap text-slate-800">
+                          {log.date}
                         </td>
-                      )}
-                      <td className="py-2.5 px-3">
-                        <p className="font-semibold text-slate-900">{log.categoryName}</p>
-                        <p className="text-slate-700 mt-0.5">{log.description}</p>
-                        {log.workResult && (
-                          <p className="text-[11px] text-slate-500 mt-0.5">
-                            Hasil: {log.workResult}
-                          </p>
+                        {!spjEmployee && (
+                          <td className="py-2.5 px-3">
+                            <p className="font-semibold text-slate-900">{log.employeeName}</p>
+                            <p className="text-[11px] text-slate-500">
+                              {log.workerCategory === 'keamanan' ? 'Keamanan' : 'Kebersihan'} ·{' '}
+                              {log.locationName}
+                            </p>
+                          </td>
                         )}
-                      </td>
-                      <td className="py-2.5 px-3 text-right font-mono whitespace-nowrap">
-                        {log.startTime}–{log.endTime}
-                        {log.crossesMidnight ? ' (+1h)' : ''}
-                      </td>
-                      <td className="py-2.5 px-3 text-right font-mono whitespace-nowrap">
-                        {formatDuration(log.durationMinutes)}
-                      </td>
-                      <td className="py-2.5 px-3">
-                        <ActivityStatusLabel status={log.status} isLocked={log.isLocked} />
-                        {log.validatorName && (
-                          <p className="text-[11px] text-slate-500 mt-0.5">
-                            PIC: {log.validatorName}
-                          </p>
-                        )}
-                      </td>
-                    </tr>
-                  ))
+                        <td className="py-2.5 px-3">
+                          <p className="font-semibold text-slate-900">{log.categoryName}</p>
+                          <p className="text-slate-700 mt-0.5">{log.description}</p>
+                          {log.workResult && (
+                            <p className="text-[11px] text-slate-500 mt-0.5">
+                              Hasil: {log.workResult}
+                            </p>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono whitespace-nowrap">
+                          {log.startTime}–{log.endTime}
+                          {log.crossesMidnight ? ' (+1h)' : ''}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono whitespace-nowrap">
+                          {formatDuration(log.durationMinutes)}
+                        </td>
+                        <td className="py-2.5 px-3">
+                          {logPhotos.length === 0 ? (
+                            <span className="text-[11px] text-slate-400 block text-center">-</span>
+                          ) : (
+                            <div className="flex items-center justify-center gap-1 flex-wrap">
+                              {logPhotos.slice(0, 2).map((p) => (
+                                <button
+                                  key={p.id}
+                                  type="button"
+                                  onClick={() =>
+                                    setLightboxPhoto({
+                                      src: p.dataUrl,
+                                      caption: `${log.date} · ${log.categoryName} (${log.employeeName})`,
+                                    })
+                                  }
+                                  className="block rounded overflow-hidden border border-slate-200 hover:border-[#0D9488] cursor-pointer"
+                                  title="Klik untuk memperbesar foto"
+                                >
+                                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                                  <img
+                                    src={p.dataUrl}
+                                    alt={p.fileName}
+                                    referrerPolicy="no-referrer"
+                                    className="w-12 h-10 object-cover"
+                                  />
+                                </button>
+                              ))}
+                              {logPhotos.length > 2 && (
+                                <span className="text-[10px] font-mono text-slate-500">
+                                  +{logPhotos.length - 2}
+                                </span>
+                              )}
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-3">
+                          <ActivityStatusLabel status={log.status} isLocked={log.isLocked} />
+                          {log.validatorName && (
+                            <p className="text-[11px] text-slate-500 mt-0.5">
+                              PIC: {log.validatorName}
+                            </p>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })
                 )}
               </tbody>
             </table>
+          </div>
+        )}
+
+        {/* Dedicated Photo Documentation Table for Every Activity */}
+        {filteredLogs.length > 0 && reportType !== 'jam_kerja' && reportType !== 'kinerja' && (
+          <div className="pt-4 border-t border-slate-200 space-y-2.5">
+            <h3 className="text-xs font-bold text-[#0F1E3D] flex items-center gap-1.5">
+              <ImageIcon className="w-4 h-4 text-[#0D9488]" />
+              <span>Tabel Tampilan Foto Dokumentasi Setiap Aktivitas</span>
+            </h3>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="bg-[#0D9488] text-white">
+                    <th className="py-2 px-3 w-10 text-center">No</th>
+                    <th className="py-2 px-3 w-28">Tanggal &amp; Jam</th>
+                    <th className="py-2 px-3">Aktivitas &amp; Petugas</th>
+                    <th className="py-2 px-3 w-64 text-center">Foto Dokumentasi Bukti</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200">
+                  {filteredLogs.map((log, idx) => {
+                    const logPhotos = getPhotosForLog(log.id, log.photoIds);
+                    return (
+                      <tr key={`photo_row_${log.id}`} className="align-middle">
+                        <td className="py-2.5 px-3 font-mono text-center text-slate-600">
+                          {idx + 1}
+                        </td>
+                        <td className="py-2.5 px-3 font-mono whitespace-nowrap text-slate-700">
+                          <span className="block">{log.date}</span>
+                          <span className="text-[11px] text-slate-500">
+                            {log.startTime}–{log.endTime}
+                          </span>
+                        </td>
+                        <td className="py-2.5 px-3">
+                          <p className="font-semibold text-slate-900">{log.categoryName}</p>
+                          <p className="text-[11px] text-slate-600">
+                            {log.employeeName} · {log.locationName}
+                          </p>
+                          {log.workResult && (
+                            <p className="text-[11px] text-slate-500 mt-0.5">
+                              Hasil: {log.workResult}
+                            </p>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-3">
+                          {logPhotos.length === 0 ? (
+                            <p className="text-[11px] text-slate-400 text-center">Tidak ada foto</p>
+                          ) : (
+                            <div className="flex items-center justify-center gap-2 flex-wrap">
+                              {logPhotos.map((p) => (
+                                <button
+                                  key={`tbl_${p.id}`}
+                                  type="button"
+                                  onClick={() =>
+                                    setLightboxPhoto({
+                                      src: p.dataUrl,
+                                      caption: `${log.date} · ${log.categoryName} (${log.employeeName})`,
+                                    })
+                                  }
+                                  className="block rounded-lg overflow-hidden border border-slate-200 hover:border-[#0D9488] cursor-pointer"
+                                  title="Klik untuk memperbesar foto"
+                                >
+                                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                                  <img
+                                    src={p.dataUrl}
+                                    alt={p.fileName}
+                                    referrerPolicy="no-referrer"
+                                    className="w-24 h-18 object-cover"
+                                  />
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
           </div>
         )}
 
@@ -878,6 +1042,55 @@ export default function ReportsModule() {
             ))}
           </div>
         </section>
+      )}
+
+      {/* PDF Preview Popup before Download */}
+      <PdfPreviewModal
+        preview={pdfPreview}
+        title={`Pratinjau ${currentTypeObj.label} — ${periodInfo.label}`}
+        onClose={() => {
+          if (pdfPreview) pdfPreview.revoke();
+          setPdfPreview(null);
+        }}
+        onDownloaded={() => notify('success', 'Dokumen laporan PDF berhasil diunduh.')}
+      />
+
+      {/* Lightweight Photo Lightbox */}
+      {lightboxPhoto && (
+        <div
+          className="no-print fixed inset-0 z-[75] bg-slate-950/80 flex items-center justify-center p-4"
+          onClick={() => setLightboxPhoto(null)}
+          role="dialog"
+          aria-modal="true"
+        >
+          <div
+            className="bg-white rounded-2xl overflow-hidden max-w-2xl w-full shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-4 py-2.5 border-b border-slate-200 flex items-center justify-between gap-2">
+              <p className="text-xs font-semibold text-[#0F1E3D] truncate">
+                {lightboxPhoto.caption}
+              </p>
+              <button
+                type="button"
+                onClick={() => setLightboxPhoto(null)}
+                aria-label="Tutup foto"
+                className="p-1 text-slate-500 hover:text-slate-900 rounded cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-3 bg-slate-100 flex items-center justify-center">
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img
+                src={lightboxPhoto.src}
+                alt={lightboxPhoto.caption}
+                referrerPolicy="no-referrer"
+                className="max-h-[75vh] w-auto rounded-lg object-contain"
+              />
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );
